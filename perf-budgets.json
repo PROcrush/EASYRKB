@@ -72,12 +72,12 @@
   "enforcement": {
     "ci": {
       "bundle": "scripts/check-bundle-size.ts",
-      "firstRows": "e2e/performance.spec.ts",
       "ipcResponse": "src-tauri/tests/commands.rs"
     },
     "local": {
       "deckFrames": "npm run perf:gate",
-      "scrollFrames": "npm run perf:gate"
+      "scrollFrames": "npm run perf:gate",
+      "firstRows": "pnpm perf:gate"
     },
     "measurement": "npm run perf:measure"
   }

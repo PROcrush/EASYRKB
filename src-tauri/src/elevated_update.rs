@@ -283,7 +283,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_updater_key_is_present_and_decodes() {
+    fn embedded_updater_key_matches_the_update_configuration() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        if config.pointer("/plugins/updater").is_none() {
+            assert_eq!(
+                config.pointer("/bundle/createUpdaterArtifacts"),
+                Some(&serde_json::Value::Bool(false)),
+                "a build without updater configuration must explicitly disable update artifacts"
+            );
+            let missing_key = Err("the embedded updater public key is missing".to_owned());
+            assert_eq!(updater_public_key(), missing_key);
+            assert_eq!(
+                verify(b"not an installer", "not-base64"),
+                missing_key.map(|_| ())
+            );
+            return;
+        }
+
         let decoded =
             decode_base64_text(&updater_public_key().unwrap(), "updater public key").unwrap();
         assert!(decoded.contains("minisign public key"));

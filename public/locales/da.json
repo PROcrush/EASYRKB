@@ -1734,5 +1734,18 @@
   "This file is not a valid NCM file.": "This file is not a valid NCM file.",
   "Use when your players support these files. Incompatible files may not play on older equipment.": "Use when your players support these files. Incompatible files may not play on older equipment.",
   "{count} files selected": "{count} files selected",
-  "{done} converted · {failed} failed · {total} total": "{done} converted · {failed} failed · {total} total"
+  "{done} converted · {failed} failed · {total} total": "{done} converted · {failed} failed · {total} total",
+  "Build": "Build",
+  "Conversion stopped.": "Conversion stopped.",
+  "Could not load tracks.": "Could not load tracks.",
+  "Could not update '{}': {reason}. The existing USB library has not been changed.": "Could not update '{}': {reason}. The existing USB library has not been changed.",
+  "Import converted files": "Import converted files",
+  "NCM conversion: {done}/{total}": "NCM conversion: {done}/{total}",
+  "NCM results: {done}/{total}": "NCM results: {done}/{total}",
+  "Retry": "Retry",
+  "That track could not be loaded.": "That track could not be loaded.",
+  "The track list is still loading.": "The track list is still loading.",
+  "Files were imported, but the library view could not be refreshed.": "Files were imported, but the library view could not be refreshed.",
+  "Imported {count} files · {existing} already in library · {skipped} skipped": "Imported {count} files · {existing} already in library · {skipped} skipped",
+  "Skipped files ({count})": "Skipped files ({count})"
 }

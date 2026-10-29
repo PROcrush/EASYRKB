@@ -29,6 +29,7 @@ import { clearWaveformPreviewCache } from "@/views/browser/WaveformPreview";
 import { TreeView } from "@/views/tree/TreeView";
 import { ConnectedTopBar } from "@/views/topbar/TopBar";
 import { StatusBar } from "@/views/statusbar/StatusBar";
+import type { NcmSnapshot } from "@/views/ncm/queue";
 import { LinkDeckStrip } from "@/views/statusbar/LinkDeckStrip";
 import styles from "./App.module.css";
 import { detectPlatform, dispatch, isTyping, menuAccelerator } from "@/lib/shortcuts";
@@ -404,6 +405,8 @@ function AppBody() {
   const [reportOpen, setReportOpen] = useState(false);
   const [recoveryPath, setRecoveryPath] = useState<string | null>(null);
   const [ncmOpen, setNcmOpen] = useState(false);
+  const [ncmStarted, setNcmStarted] = useState(false);
+  const [ncmProgress, setNcmProgress] = useState<NcmSnapshot | null>(null);
   const openReport = useCallback(() => {
     void getBackend().then(backend => backend.openReportWindow()).then(opened => { if (!opened) setReportOpen(true); });
   }, []);
@@ -1186,15 +1189,18 @@ function AppBody() {
    * is there, else shows `kPlayerOperateErrorLoadMissingFile`, "Load error.
    * The file could not be found.", @0x101abb0f4 and returns].
    */
+  const deckLoadRequest = useRef({ a: 0, b: 0 });
+  const linkDropRequest = useRef(new Map<number, number>());
   const deckLoaders = useMemo(() => {
-    const guard = (set: (row: RowDto | null) => void) => (row: RowDto | null) => {
+    const guard = (deck: "a" | "b", set: (row: RowDto | null) => void) => (row: RowDto | null) => {
+      deckLoadRequest.current[deck] += 1;
       if (row?.missing === true) {
         refuse(t("Load error. The file could not be found."));
         return;
       }
       set(row);
     };
-    return { a: guard(setPlayerTrack), b: guard(setPlayerTrackB) };
+    return { a: guard("a", setPlayerTrack), b: guard("b", setPlayerTrackB) };
   }, [refuse, t]);
 
   /**
@@ -1205,29 +1211,38 @@ function AppBody() {
    * frame the app draws.
    */
   const loadDroppedInto = useMemo(() => {
-    const into = (put: (row: RowDto) => void) => () => {
-      const row = draggedTracks?.row;
+    const into = (deck: "a" | "b", put: (row: RowDto) => void) => () => {
+      const drag = draggedTracks;
       setDraggedTracks(null);
-      // Nothing is written: which track a deck is holding is not part of the
-      // library, so this is the one drop that cannot be refused.
-      if (row) put(row);
+      if (!drag) return;
+      if (!drag.resolveRow) { put(drag.row); return; }
+      const request = ++deckLoadRequest.current[deck];
+      void drag.resolveRow().then(row => {
+        if (row && deckLoadRequest.current[deck] === request) put(row);
+      }).catch(e => {
+        if (deckLoadRequest.current[deck] === request) refuse(e instanceof Error ? e.message : "That track could not be loaded.");
+      });
     };
-    return { a: into(deckLoaders.a), b: into(deckLoaders.b) };
-  }, [draggedTracks, deckLoaders]);
+    return { a: into("a", deckLoaders.a), b: into("b", deckLoaders.b) };
+  }, [draggedTracks, deckLoaders, refuse]);
 
   // Dropping a track onto a CDJ row in the LINK strip tells that player to
   // load it from us over Pro DJ Link.
   const loadDroppedOnLink = useCallback(
     (playerNumber: number) => {
-      const id = draggedTracks?.row.id;
+      const drag = draggedTracks;
       setDraggedTracks(null);
-      if (!id) return;
+      if (!drag) return;
+      const request = (linkDropRequest.current.get(playerNumber) ?? 0) + 1;
+      linkDropRequest.current.set(playerNumber, request);
       void (async () => {
-        const backend = await getBackend();
         try {
-          await backend.loadTrackOnLink(playerNumber, id);
+          const row = drag.resolveRow ? await drag.resolveRow() : drag.row;
+          if (!row || linkDropRequest.current.get(playerNumber) !== request) return;
+          const backend = await getBackend();
+          await backend.loadTrackOnLink(playerNumber, row.id);
         } catch (e) {
-          refuse(e instanceof Error ? e.message : "That track could not be sent to the player.");
+          if (linkDropRequest.current.get(playerNumber) === request) refuse(e instanceof Error ? e.message : "That track could not be sent to the player.");
         }
       })();
     },
@@ -1956,6 +1971,17 @@ function AppBody() {
   // Import from a picker: files (Import) or whole folders (Import Folder). Both
   // land the same way — pick, import, refresh the tree, queue Auto Analysis —
   // so the only difference is which native picker opens and the status wording.
+  const finishImport = useCallback(async (backend: Backend, imported: ImportReport) => {
+    const total = imported.imported + imported.skipped.length;
+    const already = imported.existing.length > 0 ? `; ${imported.existing.length} already in the library` : "";
+    report(imported.skipped.length === 0
+      ? `Imported ${imported.imported} of ${total} files${already}.`
+      : `Imported ${imported.imported} of ${total} files; ${imported.skipped.length} skipped${already}.`);
+    try { setTree(await backend.playlistTree()); }
+    catch { refuse("Files were imported, but the library view could not be refreshed."); }
+    if (analysisPrefs.auto && imported.tracks.length > 0) analysis.add(imported.tracks);
+  }, [report, refuse, analysisPrefs.auto, analysis]);
+
   const runImport = useCallback(
     async (choosing: string, pick: (backend: Backend) => Promise<ImportReport | null>) => {
       report(choosing);
@@ -1966,22 +1992,12 @@ function AppBody() {
           setNote(null);
           return;
         }
-        const total = imported.imported + imported.skipped.length;
-        const already = imported.existing.length > 0 ? `; ${imported.existing.length} already in the library` : "";
-        report(
-          imported.skipped.length === 0
-            ? `Imported ${imported.imported} of ${total} files${already}.`
-            : `Imported ${imported.imported} of ${total} files; ${imported.skipped.length} skipped${already}.`,
-        );
-        setTree(await backend.playlistTree());
-        // Auto Analysis in Preferences: what just landed goes straight into
-        // the queue, as rekordbox does unless told not to.
-        if (analysisPrefs.auto && imported.tracks.length > 0) analysis.add(imported.tracks);
+        await finishImport(backend, imported);
       } catch (e) {
         refuse(e instanceof Error ? e.message : "Those files could not be imported.");
       }
     },
-    [report, refuse, analysisPrefs.auto, analysis],
+    [report, refuse, finishImport],
   );
 
   const importFromMenu = useCallback(
@@ -2607,12 +2623,12 @@ function AppBody() {
 
   const tip = useTooltip();
   const openViewSettings = useCallback(() => openPreferences("view"), [openPreferences]);
-  const ejectA = useCallback(() => setPlayerTrack(null), []);
-  const ejectB = useCallback(() => setPlayerTrackB(null), []);
+  const ejectA = useCallback(() => deckLoaders.a(null), [deckLoaders]);
+  const ejectB = useCallback(() => deckLoaders.b(null), [deckLoaders]);
   const masterA = useCallback(() => setSyncMaster("a"), [setSyncMaster]);
   const masterB = useCallback(() => setSyncMaster("b"), [setSyncMaster]);
   const exportDeckTrack = useCallback((device: string, id: string) => exportTrackTo(device, [id]), [exportTrackTo]);
-  const showInformation = useCallback((row: RowDto) => { setPlayerTrack(row); setInfoOpen(true); }, []);
+  const showInformation = useCallback((row: RowDto) => { deckLoadRequest.current.a += 1; setPlayerTrack(row); setInfoOpen(true); }, []);
   const toggleFilter = useCallback(() => setFilterOpen(was => !was), []);
   const filterBar = useMemo(() => <TrackFilter state={filterState} onChange={setFilterState}
     values={filterValues} masterBpmX100={masterBpmX100} />, [filterState, filterValues, masterBpmX100]);
@@ -2677,7 +2693,7 @@ function AppBody() {
       <ConnectedTopBar
         clock={clock}
         onOpenSettings={openViewSettings}
-        onOpenNcm={() => setNcmOpen(true)}
+        onOpenNcm={() => { setNcmStarted(true); setNcmOpen(true); }}
         layout={layout}
         onLayoutChange={setLayout}
       />
@@ -3031,7 +3047,15 @@ function AppBody() {
       ) : null}
       {reportOpen ? <ReportBug onClose={() => setReportOpen(false)} /> : null}
       {recoveryPath ? <Suspense fallback={null}><UsbRecoveryDialog path={recoveryPath} onClose={() => { setRecoveryPath(null); refreshDevices(); }} /></Suspense> : null}
-      {ncmOpen ? <Suspense fallback={null}><NcmConverter onClose={() => setNcmOpen(false)} /></Suspense> : null}
+      {ncmStarted ? <Suspense fallback={null}><NcmConverter open={ncmOpen}
+        onClose={() => setNcmOpen(false)} onProgress={setNcmProgress} readOnly={readOnly}
+        onImport={async paths => {
+          if (readOnly) throw new Error("The library is read-only.");
+          const backend = await getBackend();
+          const imported = await backend.importPaths(paths);
+          await finishImport(backend, imported);
+          return imported;
+        }} /></Suspense> : null}
       {smartEditor ? (
         <SmartPlaylistEditor
           title={smartEditor.mode === "create" ? "Create New Intelligent Playlist" : "Edit the Intelligent Playlist"}
@@ -3062,6 +3086,9 @@ function AppBody() {
       </div>
 
       <StatusBar
+        taskNotice={!ncmOpen && ncmProgress && ncmProgress.sources.length > 0 ? <button type="button" onClick={() => setNcmOpen(true)}>
+          {t(ncmProgress.busy ? "NCM conversion: {done}/{total}" : "NCM results: {done}/{total}", { done: ncmProgress.succeeded + ncmProgress.failed, total: ncmProgress.sources.length })}
+        </button> : null}
         jobs={jobList}
         onStopJob={stopJob}
         exports={(exportRunning ? exportBatch : []).map(job => ({

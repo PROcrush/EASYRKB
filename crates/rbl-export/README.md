@@ -28,6 +28,13 @@ The [manifest](Cargo.toml) lists dependencies and feature flags.
 
 Writes are confined to the selected destination; use temporary destinations in tests. Preserve stable identities, cross-database path agreement, cancellation, and conflict handling. A database round trip, FAT32 filesystem validation, firmware playback, and physical-device behavior are separate results.
 
+An update that cannot read, copy or convert an existing USB track aborts before
+publication, leaving the previous audio, analysis and databases intact. A new
+failed track may still be skipped. Cancellation is checked inside audio copy,
+hash and conversion loops as well as before publication; a commit already in
+progress finishes normally. Recovery and device reconciliation keep analysis
+file paths and load their contents one track at a time.
+
 ## Run focused checks
 
 From the repository root:

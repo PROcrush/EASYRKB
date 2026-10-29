@@ -126,6 +126,9 @@ pub struct SourceTrack {
     pub file_size: u64,
     /// Analysis to copy alongside, as (extension, bytes).
     pub analysis: Vec<(String, Vec<u8>)>,
+    /// Alternative to `analysis`: disk files read one track at a time.
+    /// Supplying both forms is refused rather than silently dropping either.
+    pub analysis_files: Vec<(String, PathBuf)>,
     /// The track's artwork, where the library keeps it; `None` for none.
     pub artwork: Option<PathBuf>,
     /// The library's ids of the My Tags on the track.
@@ -198,11 +201,11 @@ pub struct ExportReport {
     /// Artwork files written this run; four per image, as rekordbox writes.
     pub artwork_files: usize,
     pub pdb_bytes: usize,
-    /// Tracks skipped because their audio was missing or unreadable.
+    /// New tracks skipped because their audio was missing.
     pub skipped: Vec<String>,
-    /// Tracks left out because their audio could not be read, converted or
-    /// copied, as "title: reason". The rest of the export carries on without
-    /// them.
+    /// New tracks left out because their audio could not be read, converted
+    /// or copied, as "title: reason". Failed updates of existing USB tracks
+    /// abort publication instead of returning a partial report.
     pub failed: Vec<String>,
     /// Tracks whose audio was already on the stick, unchanged, and left alone.
     pub reused: usize,
@@ -590,12 +593,17 @@ fn layouts(tracks: &[SourceTrack], ids: &[u32], root: &str, previous: Option<&Ma
 
 /// Compare bytes, not merely size/mtime: removable media may have been edited.
 fn files_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
+    files_equal_cancellable(a, b, &|| false)
+}
+
+fn files_equal_cancellable(a: &Path, b: &Path, cancelled: &dyn Fn() -> bool) -> std::io::Result<bool> {
     use std::io::Read;
     let mut a = std::fs::File::open(a)?;
     let mut b = match std::fs::File::open(b) { Ok(f) => f, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false), Err(e) => return Err(e) };
     if a.metadata()?.len() != b.metadata()?.len() { return Ok(false); }
     let mut left = vec![0_u8; 65536]; let mut right = vec![0_u8; 65536];
     loop {
+        check_cancelled_io(cancelled)?;
         let n = a.read(&mut left)?;
         if n == 0 { return Ok(true); }
         b.read_exact(&mut right[..n])?;
@@ -603,12 +611,12 @@ fn files_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
     }
 }
 
-fn file_hash(path: &Path) -> std::io::Result<u64> {
+fn file_hash(path: &Path, cancelled: &dyn Fn() -> bool) -> std::io::Result<u64> {
     use std::io::Read;
     let mut f = std::fs::File::open(path)?;
     let mut h = 0xcbf2_9ce4_8422_2325_u64;
     let mut buffer = vec![0_u8; 65536];
-    loop { let n = f.read(&mut buffer)?; if n == 0 { break; } for b in &buffer[..n] { h = (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3); } }
+    loop { check_cancelled_io(cancelled)?; let n = f.read(&mut buffer)?; if n == 0 { break; } for b in &buffer[..n] { h = (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3); } }
     Ok(h)
 }
 
@@ -851,7 +859,7 @@ pub fn export_with_options(
     export_cancellable(destination, tracks, playlists, my_tags, options, progress, &|| false)
 }
 
-/// Cancellation is checked between tracks and before publishing staged files.
+/// Cancellation is checked between I/O blocks, decode packets and before publication.
 /// Once publication starts it finishes atomically rather than leaving a partial library.
 #[allow(clippy::too_many_lines, reason = "ordered export publication pipeline")]
 pub fn export_cancellable(
@@ -975,10 +983,10 @@ pub fn export_cancellable(
         let mut place = layouts[index].clone();
         let source = track.source_path.to_string_lossy().into_owned();
         let key = track_key(track.id, &source);
+        let replacing = stale.contains_key(&key) || track.device.is_some();
 
-        // Read the source before claiming the previous entry: a track whose
-        // audio has gone leaves its entry in `stale`, so the copy on the stick
-        // is removed rather than orphaned by databases that no longer name it.
+        // Existing USB tracks must survive any source/update failure. Only a
+        // genuinely new bad track can be skipped while publishing the rest.
         let preserved = track.device.as_ref().is_some_and(|d| d.preserve);
         // A track the stick holds without its audio (deleted by hand, or
         // left by another writer) is carried as the stick has it: its rows,
@@ -996,6 +1004,7 @@ pub fn export_cancellable(
                 (track.file_size, 0)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if replacing { return Err(update_failed(track, &e.to_string())); }
                 report.skipped.push(track.title.clone());
                 continue;
             }
@@ -1012,7 +1021,7 @@ pub fn export_cancellable(
                 Ok(true) => Some(target),
                 Ok(false) => None,
                 Err(e) => {
-                    fail_track(&mut report, track, &format!("Could not read the audio: {e}"));
+                    fail_track(&mut report, track, &format!("Could not read the audio: {e}"), replacing)?;
                     continue;
                 }
             },
@@ -1052,8 +1061,7 @@ pub fn export_cancellable(
         let adopted = !in_place && adopted_paths.get(index).and_then(Option::as_deref) == Some(place.audio.as_str());
         let profile = conversion.map_or("", rbl_audio::compatibility::Format::profile);
         let audio_dest = under(destination, &place.audio);
-        // Looked at, not yet claimed: a track that fails below must leave
-        // its entry in `stale`.
+        // Keep the previous identity until the replacement is ready.
         let previous_entry = stale.get(&key).copied();
         // Unchanged means: same source bytes by size and time, same place on
         // the stick, and still actually there.
@@ -1070,11 +1078,12 @@ pub fn export_cancellable(
         let source_hash = if let Some(c) = previous_entry.filter(|_| conversion.is_some() && copy_unchanged) {
             c.conversion_source_hash
         } else if conversion.is_some() {
-            match file_hash(&track.source_path) {
+            match file_hash(&track.source_path, cancelled) {
                 Ok(hash) => hash,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(ExportError::Cancelled),
                 Err(e) if is_device_gone(&e) => return Err(ExportError::DeviceGone),
                 Err(e) => {
-                    fail_track(&mut report, track, &format!("Could not read the audio: {e}"));
+                    fail_track(&mut report, track, &format!("Could not read the audio: {e}"), replacing)?;
                     continue;
                 }
             }
@@ -1092,16 +1101,16 @@ pub fn export_cancellable(
             carried.map(|c| c.audio_hash)
         } else if unchanged_metadata {
             match carried.filter(|c| c.audio_hash != 0) {
-                Some(_) => match file_hash(&audio_dest) {
+                Some(_) => match file_hash(&audio_dest, cancelled) {
                     Ok(hash) => Some(hash),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(e.into()),
+                    Err(e) => return Err(export_io(e)),
                 },
                 None => None,
             }
         } else { None };
         let current_source_hash = if unchanged_metadata && !copy_unchanged && conversion.is_none() {
-            Some(file_hash(&track.source_path)?)
+            Some(file_hash(&track.source_path, cancelled).map_err(export_io)?)
         } else { None };
         let unchanged = unchanged_metadata && if let Some(c) = carried {
             if copy_unchanged { true }
@@ -1110,7 +1119,7 @@ pub fn export_cancellable(
                 existing_audio_hash == Some(c.audio_hash)
                     && (conversion.is_some() || current_source_hash == existing_audio_hash)
             }
-            else { files_equal(&track.source_path, &audio_dest)? }
+            else { files_equal_cancellable(&track.source_path, &audio_dest, cancelled).map_err(export_io)? }
         } else { false };
 
         let output_size;
@@ -1137,21 +1146,24 @@ pub fn export_cancellable(
                 std::fs::create_dir_all(parent).map_err(context(format!("Could not create the folder for '{}'", track.title)))?;
             }
             let written = match conversion {
-                Some(target) => rbl_audio::compatibility::convert(&track.source_path, &audio_dest, target)
-                    .map_err(|e| std::io::Error::other(format!("{}: {e}", track.title))),
-                None => copy_staged(&track.source_path, &audio_dest),
+                Some(target) => rbl_audio::compatibility::convert_cancellable(&track.source_path, &audio_dest, target, cancelled)
+                    .map_err(|e| match e {
+                        rbl_audio::AudioError::Io(e) => e,
+                        e => std::io::Error::other(format!("{}: {e}", track.title)),
+                    }),
+                None => copy_data_with_durability(&track.source_path, &audio_dest, false, cancelled),
             };
             match written {
                 Ok(bytes) => { output_size = bytes; report.bytes_copied += bytes; },
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(ExportError::Cancelled),
                 Err(e) if is_device_gone(&e) => return Err(ExportError::DeviceGone),
                 Err(e) => {
-                    // One bad file must not stop the sync. Take back what this
-                    // track had counted, leave any earlier copy to be handled
-                    // as for a track that is no longer selected, and go on.
+                    // A failed update aborts the staged transaction, preserving
+                    // every published copy. New failed tracks can be skipped.
                     let _ = std::fs::remove_file(&audio_dest);
                     if carried.is_some() { report.tracks_updated -= 1; } else { report.tracks_added -= 1; }
                     if let Some(c) = carried { stale.insert(key, c); }
-                    fail_track(&mut report, track, &format!("Could not copy it to the USB: {e}"));
+                    fail_track(&mut report, track, &format!("Could not copy it to the USB: {e}"), replacing)?;
                     continue;
                 }
             }
@@ -1169,8 +1181,16 @@ pub fn export_cancellable(
             }
         }
 
+        if !track.analysis.is_empty() && !track.analysis_files.is_empty() {
+            return Err(ExportError::Conflict(format!("Ambiguous analysis sources for '{}'", track.title)));
+        }
+        let file_analysis = track.analysis_files.iter().map(|(extension, path)| {
+            check_cancelled_io(cancelled)?;
+            Ok((extension.clone(), std::fs::read(path)?))
+        }).collect::<std::io::Result<Vec<_>>>().map_err(export_io)?;
+        let source_analysis = if file_analysis.is_empty() { &track.analysis } else { &file_analysis };
         let exported_analysis = if track.device.as_ref().is_some_and(|d| d.preserve) { None } else {
-            Some(track.analysis.iter().map(|(extension, bytes)| {
+            Some(source_analysis.iter().map(|(extension, bytes)| {
                 let mut parsed = rbl_anlz::parse(bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
                 let path_bytes = rbl_anlz::AnlzBuilder::new().path(&place.audio).finish();
                 let path = rbl_anlz::parse(&path_bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -1204,7 +1224,7 @@ pub fn export_cancellable(
                 Ok::<_, std::io::Error>((extension.clone(), parsed.to_bytes()))
             }).collect::<std::io::Result<Vec<_>>>()?)
         };
-        let analysis = exported_analysis.as_deref().unwrap_or(&track.analysis);
+        let analysis = exported_analysis.as_deref().unwrap_or(source_analysis);
         let device_stem = track.device.as_ref().map(|d| d.analysis_stem.as_str())
             .filter(|s| !s.is_empty()).unwrap_or("ANLZ0000");
         let analysis_stem = if preserved { device_stem } else { "ANLZ0000" };
@@ -1227,11 +1247,11 @@ pub fn export_cancellable(
                 .iter()
                 .all(|(extension, bytes)| std::fs::read(anlz_dir.join(format!("{analysis_stem}.{extension}"))).is_ok_and(|b| b == *bytes)));
         for extension in ["DAT", "EXT", "2EX"] {
-            if !track.analysis.iter().any(|(e, _)| e == extension) && anlz_dir.join(format!("{analysis_stem}.{extension}")).exists() {
+            if !analysis.iter().any(|(e, _)| e == extension) && anlz_dir.join(format!("{analysis_stem}.{extension}")).exists() {
                 deletions.push(PathBuf::from(format!("{}/{analysis_stem}.{extension}", place.anlz_dir.trim_start_matches('/'))));
             }
         }
-        if !track.analysis.is_empty() && !analysis_current {
+        if !analysis.is_empty() && !analysis_current {
             let anlz_dir = under(publication.stage(), &place.anlz_dir);
             let failed = context(format!("Could not write the analysis of '{}'", track.title));
             std::fs::create_dir_all(&anlz_dir).map_err(&failed)?;
@@ -1242,7 +1262,7 @@ pub fn export_cancellable(
         }
         // The path the databases carry, whether or not the file was written
         // this run.
-        let analyze_path = if track.analysis.iter().any(|(e, _)| e.eq_ignore_ascii_case("DAT")) {
+        let analyze_path = if analysis.iter().any(|(e, _)| e.eq_ignore_ascii_case("DAT")) {
             format!("{}/{analysis_stem}.DAT", place.anlz_dir)
         } else {
             String::new()
@@ -1268,11 +1288,11 @@ pub fn export_cancellable(
             // taken to hold by its identity and size, as rekordbox takes it
             // without reading it back. The copy's stamp below then lets the
             // next sync trust it as one this export wrote.
-            file_hash(&track.source_path)?
+            file_hash(&track.source_path, cancelled).map_err(export_io)?
         } else if unchanged {
-            existing_audio_hash.map_or_else(|| file_hash(&audio_dest), Ok)?
+            existing_audio_hash.map_or_else(|| file_hash(&audio_dest, cancelled), Ok).map_err(export_io)?
         } else {
-            file_hash(&under(publication.stage(), &place.audio))?
+            file_hash(&under(publication.stage(), &place.audio), cancelled).map_err(export_io)?
         };
         // Publication renames the staged copy into place, which keeps its
         // size and time, so the staged file's stamp is the published one's.
@@ -1292,7 +1312,7 @@ pub fn export_cancellable(
             library_id: track.id,
             source,
             audio: place.audio.clone(),
-            anlz_dir: if track.analysis.is_empty() { String::new() } else { place.anlz_dir.clone() },
+            anlz_dir: if analysis.is_empty() { String::new() } else { place.anlz_dir.clone() },
             size,
             modified,
             analysis: analysis_hash,
@@ -1509,7 +1529,7 @@ pub fn export_cancellable(
         for name in MY_SETTINGS_FILES {
             let from = source.join(name);
             if from.is_file() && !destination.join(root_name).join(name).exists() {
-                copy_staged(&from, &publication.stage().join(root_name).join(name))?;
+                copy_data_with_durability(&from, &publication.stage().join(root_name).join(name), false, cancelled).map_err(export_io)?;
             }
         }
     }
@@ -2016,25 +2036,28 @@ fn one_library_error(error: &rbl_onelibrary::Error) -> ExportError {
 /// and the writer drains it, and a track costs the slower of the two
 /// rather than their sum.
 fn copy_data(from: &Path, to: &Path) -> std::io::Result<u64> {
-    copy_data_with_durability(from, to, true)
+    copy_data_with_durability(from, to, true, &|| false)
 }
 
 /// A staged image is flushed as a batch by `Publication::commit`; syncing it
 /// here as well only makes removable media wait twice for the same bytes.
 fn copy_staged(from: &Path, to: &Path) -> std::io::Result<u64> {
-    copy_data_with_durability(from, to, false)
+    copy_data_with_durability(from, to, false, &|| false)
 }
 
-fn copy_data_with_durability(from: &Path, to: &Path, durable: bool) -> std::io::Result<u64> {
+fn copy_data_with_durability(from: &Path, to: &Path, durable: bool, cancelled: &dyn Fn() -> bool) -> std::io::Result<u64> {
     use std::io::{Read, Write};
     let mut source = std::fs::File::open(from)?;
     let parent = to.parent().unwrap_or(Path::new("."));
     let staging = tempfile::NamedTempFile::new_in(parent)?;
     let mut target = staging.reopen()?;
     let (send, receive) = std::sync::mpsc::sync_channel::<Vec<u8>>(COPY_QUEUE);
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_stopped = std::sync::Arc::clone(&stopped);
     let writer = std::thread::spawn(move || -> std::io::Result<u64> {
         let mut total: u64 = 0;
         for chunk in receive {
+            check_cancelled_io(&|| writer_stopped.load(std::sync::atomic::Ordering::Relaxed))?;
             target.write_all(&chunk)?;
             total += chunk.len() as u64;
         }
@@ -2043,6 +2066,7 @@ fn copy_data_with_durability(from: &Path, to: &Path, durable: bool) -> std::io::
     });
     let read_result = (|| -> std::io::Result<()> {
         loop {
+            check_cancelled_io(cancelled)?;
             let mut buffer = vec![0_u8; COPY_BUFFER];
             let read = source.read(&mut buffer)?;
             if read == 0 {
@@ -2055,11 +2079,14 @@ fn copy_data_with_durability(from: &Path, to: &Path, durable: bool) -> std::io::
             }
         }
     })();
+    if read_result.is_err() { stopped.store(true, std::sync::atomic::Ordering::Relaxed); }
     drop(send);
     let written = writer
         .join()
-        .map_err(|_| std::io::Error::other("the copy's writer thread panicked"))??;
+        .map_err(|_| std::io::Error::other("the copy's writer thread panicked"))?;
     read_result?;
+    let written = written?;
+    check_cancelled_io(cancelled)?;
     staging.persist(to).map_err(|e| e.error)?;
     if durable { rbl_core::durable::sync_dir(parent)?; }
     Ok(written)
@@ -2099,15 +2126,28 @@ pub fn copy_my_settings(destination: &Path, source: &Path) -> Result<usize> {
     Ok(written)
 }
 
-/// An I/O error that says what was being done when it happened, keeping its
-/// kind; the bare OS text ("No such file or directory") names nothing a
-/// user can act on.
-/// Records a track the export is going on without.
-fn fail_track(report: &mut ExportReport, track: &SourceTrack, reason: &str) {
-    tracing::warn!(title = %track.title, path = %track.source_path.display(), %reason, "track left out of the export");
-    report.failed.push(format!("{}: {reason}", track.title));
+/// Refuse a failed replacement before any part of the new generation is published.
+fn update_failed(track: &SourceTrack, reason: &str) -> ExportError {
+    ExportError::Conflict(format!("Could not update '{}': {reason}. The existing USB library has not been changed.", track.title))
 }
 
+/// Only new failed tracks may be omitted from an otherwise successful export.
+fn fail_track(report: &mut ExportReport, track: &SourceTrack, reason: &str, replacing: bool) -> Result<()> {
+    if replacing { return Err(update_failed(track, reason)); }
+    tracing::warn!(title = %track.title, path = %track.source_path.display(), %reason, "track left out of the export");
+    report.failed.push(format!("{}: {reason}", track.title));
+    Ok(())
+}
+
+fn check_cancelled_io(cancelled: &dyn Fn() -> bool) -> std::io::Result<()> {
+    if cancelled() { Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Export stopped.")) } else { Ok(()) }
+}
+
+fn export_io(error: std::io::Error) -> ExportError {
+    if error.kind() == std::io::ErrorKind::Interrupted { ExportError::Cancelled } else { ExportError::Io(error) }
+}
+
+/// Add operation context while retaining the I/O kind used by disconnect handling.
 fn context(what: String) -> impl Fn(std::io::Error) -> std::io::Error {
     move |error| std::io::Error::new(error.kind(), format!("{what}: {error}"))
 }
@@ -2235,6 +2275,20 @@ fn staged_files(root: &Path, named: &[&str]) -> std::io::Result<Vec<PathBuf>> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_hash_can_stop_between_read_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.wav");
+        std::fs::write(&path, vec![7; 1024 * 1024]).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let result = file_hash(&path, &|| {
+            calls.set(calls.get() + 1);
+            calls.get() >= 3
+        });
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(calls.get(), 3);
+    }
 
     #[test]
     fn analysis_paths_match_independent_rekordbox_exports() {

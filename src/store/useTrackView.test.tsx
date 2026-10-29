@@ -19,6 +19,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Backend, RowDto, ViewSpec } from "@/ipc/types";
+import type { TrackView } from "./useTrackView";
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean;
@@ -120,13 +121,7 @@ const settle = async () => {
   });
 };
 
-let latest: {
-  count: number;
-  error: string | null;
-  loading: boolean;
-  rowAt: (i: number) => RowDto | undefined;
-  fresh: (i: number) => boolean;
-};
+let latest: TrackView;
 
 /** The scroll position the stand-in table is showing. */
 let window_: { start: number; end: number } = { start: 0, end: 32 };
@@ -175,6 +170,101 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   setBackend(null);
+  vi.useRealTimers();
+});
+
+describe("useTrackView page failures and uncached selections", () => {
+  it.each(["open", "page"] as const)("shows the message and detail of a structured Tauri %s error", async stage => {
+    vi.useFakeTimers();
+    ready = true;
+    const failure = { kind: "io", message: "Could not read the library.", detail: "The volume was disconnected." };
+    const backend = makeBackend();
+    setBackend({ ...backend, ...(stage === "open"
+      ? { openView: vi.fn().mockRejectedValue(failure) }
+      : { fetchRows: vi.fn().mockRejectedValue(failure) }) });
+    act(() => root.render(<Probe />));
+    await settle();
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
+    expect(latest.error).toBe("Could not read the library. The volume was disconnected.");
+  });
+
+  it("retries a transient page failure without another user interaction", async () => {
+    vi.useFakeTimers();
+    ready = true;
+    const backend = makeBackend();
+    const fetch = vi.fn((...args: Parameters<Backend["fetchRows"]>) => backend.fetchRows(...args)).mockRejectedValueOnce(new Error("Temporary read failure"));
+    setBackend({ ...backend, fetchRows: fetch });
+    act(() => root.render(<Probe />));
+    await settle();
+    expect(latest.rowAt(0)).toBeUndefined();
+    await act(async () => vi.advanceTimersByTimeAsync(250));
+    await settle();
+    expect(latest.rowAt(0)?.id).toBe("0");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(latest.error).toBeNull();
+  });
+
+  it("bounds failed page retries and lets the user retry after recovery", async () => {
+    vi.useFakeTimers();
+    ready = true;
+    const backend = makeBackend();
+    const fetch = vi.fn((...args: Parameters<Backend["fetchRows"]>) => backend.fetchRows(...args)).mockRejectedValue(new Error("Volume unavailable"));
+    setBackend({ ...backend, fetchRows: fetch });
+    act(() => root.render(<Probe />));
+    await settle();
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
+    await settle();
+    expect(latest.error).toBe("Volume unavailable");
+    expect(fetch).toHaveBeenCalledTimes(3);
+    act(() => latest.ensureRange(0, 32));
+    await act(async () => vi.advanceTimersByTimeAsync(10000));
+    expect(fetch).toHaveBeenCalledTimes(3);
+    fetch.mockImplementation((...args) => backend.fetchRows(...args));
+    act(() => latest.retry());
+    await settle();
+    expect(latest.rowAt(0)?.id).toBe("0");
+    expect(latest.error).toBeNull();
+  });
+
+  it("drops outgoing page retries when the source changes", async () => {
+    vi.useFakeTimers();
+    ready = true;
+    const backend = makeBackend();
+    const fetch = vi.fn((...args: Parameters<Backend["fetchRows"]>) => backend.fetchRows(...args)).mockRejectedValueOnce(new Error("Temporary read failure"));
+    setBackend({ ...backend, fetchRows: fetch });
+    act(() => root.render(<Probe />));
+    await settle();
+    spec = { ...SPEC, source: { kind: "tagList" } };
+    act(() => root.render(<Probe />));
+    await settle();
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(latest.rowAt(0)?.id).toBe("0");
+  });
+
+  it("resolves the first selected row after it was evicted from the page cache", async () => {
+    ready = true;
+    const count = 10_000;
+    const fetch = vi.fn((...args: Parameters<Backend["fetchRows"]>) => makeBackend().fetchRows(...args));
+    setBackend({
+      ...makeBackend(),
+      openView: () => Promise.resolve({ viewId: 1, len: count, gen: 1 }),
+      viewIdsInRange: (_view, from, to) => Promise.resolve(Array.from({ length: to - from + 1 }, (_, i) => String(from + i))),
+      fetchRows: fetch,
+    });
+    act(() => root.render(<Probe />));
+    await settle();
+    for (let start = 64; start <= 6400; start += 64) {
+      window_ = { start, end: start + 32 };
+      act(() => root.render(<Probe />));
+      await settle();
+    }
+    expect(latest.rowAt(0)).toBeUndefined();
+    expect(latest.rowAt(6400)?.id).toBe("6400");
+    const first = await latest.firstSelectedRow(new Set(["6400", "0"]));
+    expect(first?.id).toBe("0");
+    expect(fetch).toHaveBeenLastCalledWith(1, 0, 1, []);
+  });
 });
 
 describe("useTrackView, against a library that is not up yet", () => {

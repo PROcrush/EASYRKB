@@ -60,12 +60,12 @@ export default defineConfig({
       timeout: 60_000,
     },
     {
-      // The built assets, which is what the shell actually ships. The dev
+      // Production-optimized assets with an explicit isolated mock backend. The dev
       // server injects inline scripts of its own, so a policy tested against
       // it would be testing Vite rather than the app. A plain static server is
       // sufficient for these hash-route tests and stays alive on the shared
       // macOS runner for the full browser suite.
-      command: `python3 -m http.server ${previewPort} --bind 127.0.0.1 --directory dist`,
+      command: `python3 -m http.server ${previewPort} --bind 127.0.0.1 --directory dist-mock`,
       url: `http://localhost:${previewPort}`,
       reuseExistingServer: true,
       timeout: 60_000,

@@ -12,7 +12,7 @@
  */
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ViewSpec } from "@/ipc/types";
 import { __setBackend } from "@/ipc/client";
@@ -42,7 +42,7 @@ const settle = async () => {
   });
 };
 
-function render(props: { spec?: ViewSpec; libraryGeneration?: number; pendingEdits?: Map<string, { rating: number }> }) {
+function render(props: { spec?: ViewSpec; libraryGeneration?: number; pendingEdits?: Map<string, { rating: number }>; editable?: boolean }) {
   act(() => {
     root.render(
       <PreferencesProvider value={{ preferences: DEFAULT_PREFERENCES, update: noop, reset: noop }}>
@@ -61,6 +61,7 @@ function render(props: { spec?: ViewSpec; libraryGeneration?: number; pendingEdi
           libraryGeneration={props.libraryGeneration ?? 0}
           {...(props.pendingEdits ? { pendingEdits: props.pendingEdits } : {})}
           onRate={noop}
+          {...(props.editable ? { onEditField: noop, onComment: noop } : {})}
         />
       </PreferencesProvider>,
     );
@@ -104,9 +105,40 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   __setBackend(null);
+  vi.restoreAllMocks();
 });
 
 describe("TrackTable, when the library changes under it", () => {
+  it("does not remove absent global edit listeners when untouched rows leave the view", async () => {
+    render({ editable: true });
+    await settle();
+    await settle();
+    expect(rows().length).toBeGreaterThan(10);
+    const documentRemove = vi.spyOn(document, "removeEventListener");
+    const windowRemove = vi.spyOn(window, "removeEventListener");
+    act(() => root.render(<div />));
+    expect(documentRemove.mock.calls.filter(([name, , capture]) =>
+      capture === true && ["pointerdown", "keydown", "dragstart"].includes(name),
+    )).toHaveLength(0);
+    expect(windowRemove.mock.calls.filter(([name]) => name === "blur")).toHaveLength(0);
+  });
+
+  it("shows a failed load and lets Retry restore the list", async () => {
+    const backend = createMockBackend({ trackCount: 62, latencyMs: 0, writable: true });
+    let unavailable = true;
+    __setBackend({ ...backend, openView: spec => unavailable
+      ? Promise.reject(new Error("Volume unavailable")) : backend.openView(spec) });
+    render({});
+    await settle();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Volume unavailable");
+    unavailable = false;
+    act(() => host.querySelector<HTMLButtonElement>('[role="alert"] button')!.click());
+    await settle();
+    await settle();
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(rows().length).toBeGreaterThan(10);
+  });
+
   it("keeps every row on screen and in place while its page is fetched again", async () => {
     render({});
     await settle();

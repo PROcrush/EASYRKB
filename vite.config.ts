@@ -4,17 +4,28 @@ import { sentryVitePlugin } from "@sentry/vite-plugin";
 import { fileURLToPath, URL } from "node:url";
 import process from "node:process";
 import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import JavaScriptObfuscator from "javascript-obfuscator";
 
 const host = process.env.TAURI_DEV_HOST;
 const packageVersion = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version;
 const sentryOrg = process.env.SENTRY_ORG;
 const sentryProject = process.env.SENTRY_PROJECT;
-const sentryAuthToken = sentryOrg && sentryProject ? process.env.SENTRY_AUTH_TOKEN : undefined;
+// Browser fixtures must never replace a packaged release's uploaded source maps.
+const sentryAuthToken = process.env.VITE_RBL_MOCK !== "1" && sentryOrg && sentryProject
+  ? process.env.SENTRY_AUTH_TOKEN
+  : undefined;
 const sentryRelease = `rbxport@${packageVersion}`;
+let buildId = "source-archive";
+try {
+  const commit = execFileSync("git", ["rev-parse", "--short=12", "HEAD"], { encoding: "utf8" }).trim();
+  const dirty = execFileSync("git", ["status", "--porcelain"], { encoding: "utf8" }).trim().length > 0;
+  buildId = commit + (dirty ? "+local" : "");
+} catch { /* Source archives have no Git metadata. */ }
+const buildTime = new Date().toISOString();
 
 export default defineConfig({
-  define: { __APP_VERSION__: JSON.stringify(packageVersion) },
+  define: { __APP_VERSION__: JSON.stringify(packageVersion), __BUILD_ID__: JSON.stringify(buildId), __BUILD_TIME__: JSON.stringify(buildTime) },
   plugins: [react(), {
     name: "obfuscate-production",
     apply: "build",

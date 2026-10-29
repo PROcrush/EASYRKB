@@ -21,7 +21,14 @@
 .queue th:first-child { width: 46%; }
 .queue th, .queue td { padding: 10px 12px; border-bottom: 1px solid #333; overflow-wrap: anywhere; vertical-align: top; }
 .queue small { display: block; color: #aaa; }
+.queue .item { height: 66px; }
+.queue .item td > span, .queue .item small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue .spacer { padding: 0; border: 0; }
 .queue small.failed, .failed { color: #ffa28e; }
+.importDetails { margin-top: 10px; color: #ffa28e; }
+.importDetails summary { cursor: pointer; }
+.importDetails summary:focus-visible { outline: 2px solid #70baff; outline-offset: 2px; }
+.importDetails pre { max-height: 180px; overflow: auto; padding: 10px 12px; border: 1px solid #424242; border-radius: 5px; background: #151515; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .pending { color: #aaa; }
 .converting { color: #70baff; }
 .success { color: #93d5a3; }

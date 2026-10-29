@@ -147,7 +147,7 @@ test("Relocate over several tracks asks for the first file, then finds the rest 
   expect(asked.chooser).toHaveLength(1);
   expect(asked.chooser[0]).toMatch(/^Choose a new fullpath for : \d+\.mp3 \| $/);
   expect(asked.confirmed).toHaveLength(1);
-  expect(asked.confirmed[0]).toMatch(/^Would you like RBXport to find other missing file using the location of this track \?\n./);
+  expect(asked.confirmed[0]).toMatch(/^Would you like EASYRKB to find other missing file using the location of this track \?\n./);
   expect(asked.titles).toEqual(["Missing File Manager"]);
   expect(asked.labels).toEqual(["Yes/No"]);
   expect(asked.told).toEqual(["Missing File Manager: EASYRKB found 1 files."]);

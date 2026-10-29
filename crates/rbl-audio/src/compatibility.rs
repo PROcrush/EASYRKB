@@ -280,11 +280,17 @@ impl Output {
 /// Decode in bounded packets, resample with an anti-aliasing filter, and
 /// encode to a new staging file. Any decode failure aborts publication.
 /// Mono is duplicated to stereo; unsupported surround layouts are refused.
-#[allow(
-    clippy::too_many_lines,
-    reason = "linear streaming decode and resample loop"
-)]
 pub fn convert(source: &Path, destination: &Path, target: Format) -> Result<u64> {
+    convert_cancellable(source, destination, target, &|| false)
+}
+
+/// Cancellation is checked before each decode packet and resampling block.
+#[allow(clippy::too_many_lines, reason = "linear streaming decode and resample loop")]
+pub fn convert_cancellable(source: &Path, destination: &Path, target: Format, cancelled: &dyn Fn() -> bool) -> Result<u64> {
+    let check = || -> Result<()> {
+        if cancelled() { Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Conversion stopped.").into()) } else { Ok(()) }
+    };
+    check()?;
     let mut format = open(source)?;
     let track = format.default_track().ok_or(AudioError::NoTrack)?;
     let track_id = track.id;
@@ -325,6 +331,7 @@ pub fn convert(source: &Path, destination: &Path, target: Format) -> Result<u64>
     let mut pending = [Vec::<f32>::new(), Vec::<f32>::new()];
     let mut input_frames = 0_u64;
     loop {
+        check()?;
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(symphonia::core::errors::Error::IoError(e))
@@ -357,6 +364,7 @@ pub fn convert(source: &Path, destination: &Path, target: Format) -> Result<u64>
         }
         if let Some(resampler) = &mut resampler {
             while pending[0].len() >= CHUNK {
+                check()?;
                 let input = [&pending[0][..CHUNK], &pending[1][..CHUNK]];
                 let converted = resampler.process(&input, None).map_err(error)?;
                 emit(
@@ -382,6 +390,7 @@ pub fn convert(source: &Path, destination: &Path, target: Format) -> Result<u64>
     if let Some(resampler) = &mut resampler {
         let target_frames = input_frames * u64::from(RATE) / u64::from(rate);
         while output.frames < target_frames {
+            check()?;
             for channel in &mut pending {
                 channel.resize(CHUNK, 0.0);
             }
@@ -392,6 +401,7 @@ pub fn convert(source: &Path, destination: &Path, target: Format) -> Result<u64>
             }
         }
     }
+    check()?;
     output.finish()
 }
 fn emit(
@@ -422,6 +432,21 @@ mod tests {
         let info = inspect(&fixture()).unwrap();
         assert!(info.needs_conversion);
         assert_eq!(info.duration_ms, Some(250));
+    }
+
+    #[test]
+    fn conversion_can_stop_inside_a_track_without_changing_its_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = fixture();
+        let before = std::fs::read(&source).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let result = convert_cancellable(&source, &dir.path().join("partial.wav"), Format::Wav, &|| {
+            calls.set(calls.get() + 1);
+            calls.get() >= 4
+        });
+        assert!(matches!(result, Err(AudioError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted));
+        assert_eq!(calls.get(), 4);
+        assert_eq!(std::fs::read(source).unwrap(), before);
     }
 
     #[test]

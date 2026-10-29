@@ -49,7 +49,8 @@ an unavailable public command.
 `perf-budgets.json` distinguishes measured baselines, enforced gates, and
 manual targets. `pnpm budget` checks budget schema and production bundle size;
 `npm run perf:gate` runs isolated browser frame checks.
-`npm run perf:measure` builds and measures the production preview.
+`npm run perf:measure` builds and measures the production-optimized mock preview.
+Native startup is verified separately; the shipped frontend requires Tauri IPC.
 
 Do not materialize the full library in the frontend, add idle polling, or
 silently loosen a budget to make a regression pass. When rebaselining, record

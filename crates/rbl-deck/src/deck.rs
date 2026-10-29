@@ -1143,15 +1143,15 @@ mod tests {
         }
         assert_eq!(writes.ratio.load(Ordering::Relaxed), 1);
         assert_eq!(writes.pitch.load(Ordering::Relaxed), 1);
-        assert_eq!(rig.clock.tempo(), 2.0);
+        assert_eq!(rig.clock.tempo().to_bits(), 2.0_f32.to_bits());
 
         // No tolerance: a genuinely different f32 speed must still apply.
         let next = f32::from_bits(2.0_f32.to_bits() - 1);
         rig.worker.handle(Command::SetTempo(next));
         assert_eq!(writes.ratio.load(Ordering::Relaxed), 2);
-        assert_eq!(rig.clock.tempo(), next);
-        assert_eq!(rig.worker.keylock.ratio(), next);
-        assert_eq!(rig.worker.varispeed.ratio(), next);
+        assert_eq!(rig.clock.tempo().to_bits(), next.to_bits());
+        assert_eq!(rig.worker.keylock.ratio().to_bits(), next.to_bits());
+        assert_eq!(rig.worker.varispeed.ratio().to_bits(), next.to_bits());
 
         // Invalid values normalize to 1; only the first needs a setter.
         rig.worker.handle(Command::SetTempo(f32::NAN));
@@ -1159,7 +1159,7 @@ mod tests {
         rig.worker.handle(Command::SetTempo(1.0));
         assert_eq!(writes.ratio.load(Ordering::Relaxed), 3);
         assert_eq!(writes.pitch.load(Ordering::Relaxed), 3);
-        assert_eq!(rig.clock.tempo(), 1.0);
+        assert_eq!(rig.clock.tempo().to_bits(), 1.0_f32.to_bits());
     }
 
     #[test]
@@ -1170,9 +1170,9 @@ mod tests {
         rig.worker.load(2, &rig.dir.path().join("staircase.wav"));
         rig.worker.handle(Command::SetTempo(tempo));
         assert_eq!(rig.clock.load_id(), 2);
-        assert_eq!(rig.clock.tempo(), tempo);
-        assert_eq!(rig.worker.keylock.ratio(), tempo);
-        assert_eq!(rig.worker.varispeed.ratio(), tempo);
+        assert_eq!(rig.clock.tempo().to_bits(), tempo.to_bits());
+        assert_eq!(rig.worker.keylock.ratio().to_bits(), tempo.to_bits());
+        assert_eq!(rig.worker.varispeed.ratio().to_bits(), tempo.to_bits());
         rig.set_loop(FROM, FROM + BEAT_32);
         let render = rig.render(40 * BLOCK_FRAMES);
         let steady = render.frames.get(16 * BLOCK_FRAMES..).unwrap();

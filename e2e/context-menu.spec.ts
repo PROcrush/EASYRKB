@@ -161,13 +161,18 @@ test("Export Playlist lists the connected sticks and writes to the one chosen", 
   await sticks.click();
   const target = page.getByRole("dialog", { name: "Choose playback equipment" });
   await expect(target).toBeVisible();
-  await expect(target.locator('input[value="both"]')).toBeChecked();
-  await expect(target.locator('input[type="radio"]')).toHaveCount(3);
+  const libraries = target.getByRole("group", { name: "Player library format" });
+  await expect(libraries.getByRole("radio")).toHaveCount(3);
+  await expect(libraries.getByRole("radio", { name: /^Both formats/ })).toBeChecked();
+  const audio = target.getByRole("group", { name: "Audio format for this export" });
+  await expect(audio.getByRole("radio")).toHaveCount(2);
+  await expect(audio.getByRole("radio", { name: /^Keep original formats/ })).toBeChecked();
+  await expect(target.getByRole("combobox", { name: "Convert to" })).toBeDisabled();
   await target.getByRole("button", { name: "Start export" }).click();
   await expect(page.getByRole("contentinfo")).toContainText(/DJ STICK: Updated \d+ tracks/);
 });
 
-test("the track menu is the same panel, with rekordbox's entries less the cloud", async ({ page }) => {
+test("the track menu keeps rekordbox's geometry with pinyin tools and no cloud entry", async ({ page }) => {
   await page.goto("/");
   await expect(page.getByTestId("browser-title")).toContainText("Tracks)");
   await page.locator('[role="gridcell"][data-col="title"]').nth(2).click({ button: "right" });
@@ -175,18 +180,21 @@ test("the track menu is the same panel, with rekordbox's entries less the cloud"
   await expect(menu).toBeVisible();
 
   const items = await rows(menu);
-  // Twenty-one in the capture, less Cloud Library Sync.
-  expect(items).toHaveLength(20);
+  // Twenty-one in the capture, less Cloud Library Sync, plus two pinyin tools.
+  expect(items).toHaveLength(22);
   expect(items.map((i) => i.label)).toContain("Convert Memory Cues to Hot Cues");
   expect(items.map((i) => i.label)).not.toContain("Cloud Library Sync");
+  expect(items.slice(-2).map((i) => i.label)).toEqual([
+    "Generate pinyin for selected tracks", "Correct pronunciation",
+  ]);
   for (const item of items) {
     expect(item.height, item.label).toBe(25);
     expect(item.textLeft, item.label).toBe(26);
   }
-  // Twenty rows and seven separators; 1212px at 2x in the capture, one row less
-  // here. The groups are unchanged: the cloud row shared one with Export Track.
+  // The original seven separators plus one before the pinyin tools.
+  await expect(menu.getByRole("separator")).toHaveCount(8);
   const height = await menu.evaluate((m) => m.getBoundingClientRect().height);
-  expect(height).toBe(20 * 25 + 7 * 11 + 2 + 2);
+  expect(height).toBe(22 * 25 + 8 * 11 + 2 + 2);
   await expect(menu.getByRole("menuitem", { name: "Track information" })).toHaveAttribute(
     "aria-disabled",
     "true",

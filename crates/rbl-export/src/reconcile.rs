@@ -426,7 +426,7 @@ fn sources_from_legacy(root: &Path, dir: &Path, out: &mut BTreeMap<u32, SourceTr
 }
 
 /// Fills in what neither database's row alone carries: the checked source
-/// path, My Tags, the analysis file bytes, and the device identity — for
+/// path, My Tags, the analysis file paths, and the device identity — for
 /// every track the merged library actually has.
 fn fill_source_details(
     root: &Path,
@@ -452,8 +452,8 @@ fn fill_source_details(
             let base = crate::checked_under(root, &t.analysis)?;
             for extension in ["DAT", "EXT", "2EX"] {
                 let path = base.with_extension(extension);
-                match std::fs::read(&path) {
-                    Ok(bytes) => track.analysis.push((extension.into(), bytes)),
+                match std::fs::metadata(&path) {
+                    Ok(_) => track.analysis_files.push((extension.into(), path)),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
                 }

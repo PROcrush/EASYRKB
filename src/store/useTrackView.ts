@@ -10,6 +10,7 @@ import type { Backend, RowCue, RowDto, ViewSpec } from "@/ipc/types";
 import { rowCuesOf } from "@/lib/cues";
 import { RowCache, PAGE_SIZE, type CacheToken } from "@/lib/rowCache";
 import { planFetches } from "@/lib/virtual";
+import { errorMessage } from "@/lib/errorMessage";
 
 export interface TrackView {
   /** Row count of the current view. */
@@ -34,6 +35,10 @@ export interface TrackView {
   ensureRange: (start: number, end: number) => void;
   /** Ids between two row indices inclusive, resolved by the backend. */
   idsInRange: (from: number, to: number) => Promise<string[]>;
+  /** Resolve the first selected track in view order, even outside the row cache. */
+  firstSelectedRow: (ids: ReadonlySet<string>) => Promise<RowDto | undefined>;
+  /** Retry a failed view open or failed pages in the current visible range. */
+  retry: () => void;
 }
 
 /**
@@ -79,6 +84,12 @@ export function useTrackView(
   });
   const cache = useRef(new RowCache<RowDto>(PAGE_SIZE));
   const inFlight = useRef(new Set<number>());
+  const pageFailures = useRef(new Map<number, { key: string; message: string }>());
+  const [pageError, setPageError] = useState<{ key: string; message: string } | null>(null);
+  const [retryRevision, setRetryRevision] = useState(0);
+  const requestedRange = useRef({ start: 0, end: 0 });
+  const retryDelays = useRef(new Map<ReturnType<typeof setTimeout>, () => void>());
+  const mounted = useRef(true);
   // Weak keys follow the page cache's lifetime. Repeated reads of one pending
   // edit keep object identity without retaining evicted rows or stale patches.
   const overlays = useRef(new WeakMap<RowDto, { edit: Partial<RowDto>; row: RowDto }>());
@@ -114,9 +125,20 @@ export function useTrackView(
   const swapping = state.specKey !== specKey;
   // Read when a page lands, so one answered for the view before is dropped
   // rather than written over the page the current view has already fetched.
-  const tokenRef = useRef(token);
-  tokenRef.current = token;
+  const requestKey = `${specKey}:${token}`;
+  const requestKeyRef = useRef(requestKey);
+  requestKeyRef.current = requestKey;
   const cachedSource = useRef("");
+
+  useEffect(() => {
+    mounted.current = true;
+    const delays = retryDelays.current;
+    return () => {
+      mounted.current = false;
+      for (const [timer, resolve] of delays) { clearTimeout(timer); resolve(); }
+      delays.clear();
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -127,7 +149,9 @@ export function useTrackView(
       cachedSource.current = sourceKey;
     }
     inFlight.current.clear();
-    setState((s) => ({ ...s, error: null }));
+    pageFailures.current.clear();
+    setPageError(null);
+    setState((s) => ({ ...s, specKey: "", error: null }));
 
     const attempt = async (backend: Backend) => {
       // One open per spec. A later ready event — a library reload — must not
@@ -149,7 +173,7 @@ export function useTrackView(
         if (cancelled) return;
         // Mark the failure as belonging to this spec, or it reads as still
         // loading and retries forever.
-        setState((s) => ({ ...s, specKey, sourceKey, error: e instanceof Error ? e.message : String(e) }));
+        setState((s) => ({ ...s, specKey, sourceKey, error: errorMessage(e) }));
       }
     };
 
@@ -181,7 +205,7 @@ export function useTrackView(
     // specKey captures every field that changes the view, the source among
     // them, so sourceKey cannot change without it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [specKey]);
+  }, [specKey, retryRevision]);
 
   useEffect(() => {
     let stop: (() => void) | undefined;
@@ -238,30 +262,47 @@ export function useTrackView(
 
   const ensureRange = useCallback(
     (start: number, end: number) => {
+      requestedRange.current = { start, end };
       const { viewId, count } = state;
       // Fetching while a view swap is in flight would fill the cache from the
       // outgoing view under the incoming token.
-      if (!viewId || count === 0 || swapping) return;
+      if (!viewId || count === 0 || swapping || state.error) return;
       const missing = cache.current.missingPages(start, Math.min(end, count), token);
-      const toFetch = planFetches(missing, inFlight.current);
+      const toFetch = planFetches(missing.filter(page => pageFailures.current.get(page)?.key !== requestKey), inFlight.current);
       if (toFetch.length === 0) return;
 
       for (const page of toFetch) {
         inFlight.current.add(page);
         void (async () => {
           try {
-            const backend = await getBackend();
-            const rows = await backend.fetchRows(viewId, page * PAGE_SIZE, PAGE_SIZE, extraColumns);
-            // A view swap between request and response makes this page
-            // stale, and it must not land on top of the one the new view
-            // has fetched: the two answers can arrive in either order.
-            if (tokenRef.current !== token || cache.current.hasPage(page, token)) return;
-            cache.current.setPage(page, token, rows);
-            setPagesLoaded((n) => n + 1);
-          } catch {
-            // Leave the page missing; the next scroll retries it.
+            // A brief IPC/volume failure should recover without another scroll.
+            // Three attempts bound the work; a persistent error needs an explicit retry.
+            for (let attempt = 0; attempt < 3; attempt += 1) {
+              if (!mounted.current || requestKeyRef.current !== requestKey) return;
+              try {
+                const backend = await getBackend();
+                const rows = await backend.fetchRows(viewId, page * PAGE_SIZE, PAGE_SIZE, extraColumns);
+                if (!mounted.current || requestKeyRef.current !== requestKey || cache.current.hasPage(page, token)) return;
+                cache.current.setPage(page, token, rows);
+                setPagesLoaded((n) => n + 1);
+                return;
+              } catch (e) {
+                if (!mounted.current || requestKeyRef.current !== requestKey) return;
+                if (attempt === 2) {
+                  const failure = { key: requestKey, message: errorMessage(e) };
+                  pageFailures.current.set(page, failure);
+                  setPageError(failure);
+                  return;
+                }
+                await new Promise<void>(resolve => {
+                  const timer = setTimeout(() => { retryDelays.current.delete(timer); resolve(); }, attempt === 0 ? 250 : 1000);
+                  retryDelays.current.set(timer, resolve);
+                });
+              }
+            }
           } finally {
-            inFlight.current.delete(page);
+            // An outgoing request must not clear a new view's same-numbered page.
+            if (requestKeyRef.current === requestKey) inFlight.current.delete(page);
           }
         })();
       }
@@ -271,8 +312,15 @@ export function useTrackView(
     // here would fill the cache from the outgoing view.
     // extraKey changes only with visible extra columns, not on width drags.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [state, token, swapping, extraKey],
+    [state, token, swapping, extraKey, requestKey],
   );
+
+  const retry = useCallback(() => {
+    if (state.error) { setRetryRevision(n => n + 1); return; }
+    pageFailures.current.clear();
+    setPageError(null);
+    ensureRange(requestedRange.current.start, requestedRange.current.end);
+  }, [state.error, ensureRange]);
 
   /*
    * Edits kept past the app's overlay, for the rows that are stale.
@@ -331,6 +379,17 @@ export function useTrackView(
     [state.viewId],
   );
 
+  const firstSelectedRow = useCallback(async (ids: ReadonlySet<string>) => {
+    if (!state.viewId || swapping || state.error) throw new Error(state.error ?? "The track list is still loading.");
+    const backend = await getBackend();
+    const listed = await backend.viewIdsInRange(state.viewId, 0, state.count - 1);
+    const index = listed.findIndex(id => ids.has(id));
+    if (index < 0) return undefined;
+    return (await backend.fetchRows(state.viewId, index, 1, extraColumns))[0];
+    // extraKey is the stable identity of extraColumns.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.viewId, state.count, state.error, swapping, extraKey]);
+
   // Nothing has been opened yet, so the seed is all there is to draw. Once a
   // view exists the seed is gone for good — it is a picture of the last run,
   // not a fallback for a slow page.
@@ -352,13 +411,15 @@ export function useTrackView(
       // a keystroke — keeps its rows and count on screen meanwhile.
       loading: state.sourceKey !== sourceKey,
       sourceKey,
-      error: state.error,
+      error: state.error ?? (pageError?.key === requestKey ? pageError.message : null),
       rowAt: rows ? (index: number) => rows[index] : rowAt,
       fresh: rows ? () => false : fresh,
       ensureRange,
       idsInRange,
+      firstSelectedRow,
+      retry,
     }),
-    [rows, seedCount, state.count, state.sourceKey, state.error, token, sourceKey, rowAt, fresh, ensureRange, idsInRange],
+    [rows, seedCount, state.count, state.sourceKey, state.error, token, sourceKey, rowAt, fresh, ensureRange, idsInRange, firstSelectedRow, retry, pageError, requestKey],
   );
 }
 

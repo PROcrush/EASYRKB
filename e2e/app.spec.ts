@@ -725,11 +725,18 @@ test("a device shows what is on it, and a second write only syncs the difference
   // First write: everything goes.
   await expect(panel.getByRole("button", { name: "Export" })).toBeVisible();
   await panel.getByRole("button", { name: "Export" }).click();
+  const target = page.getByRole("dialog", { name: "Choose playback equipment" });
+  await expect(target).toContainText("Export to DJ STICK");
+  await target.getByRole("button", { name: "Start export" }).click();
+  await expect(target).toBeHidden();
   await expect(page.getByRole("contentinfo")).toContainText(/DJ STICK: Updated \d+ tracks/);
   await expect(panel).toContainText("Only what changed will be copied.");
 
   // Second write to the same stick: nothing changed, so nothing is copied.
   await panel.getByRole("button", { name: "Sync" }).click();
+  await expect(target).toContainText("Export to DJ STICK");
+  await target.getByRole("button", { name: "Start export" }).click();
+  await expect(target).toBeHidden();
   await expect(page.getByRole("contentinfo")).toContainText(/DJ STICK: Updated 0 tracks\. Skipped \d+ tracks \(no change\)/);
 });
 

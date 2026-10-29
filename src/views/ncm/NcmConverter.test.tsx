@@ -15,6 +15,7 @@ const close = vi.fn();
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   HTMLDialogElement.prototype.showModal = vi.fn();
+  HTMLDialogElement.prototype.close = vi.fn();
   vi.resetAllMocks();
   backend.ncmSelectFiles.mockResolvedValue(["/music/one.ncm", "/music/broken.ncm", "/music/one.ncm", "/music/other.mp3"]);
   backend.ncmSelectOutput.mockResolvedValue("/converted");
@@ -56,20 +57,82 @@ it("continues past a failed file and only retries unfinished files", async () =>
   await click("Open output folder"); expect(backend.ncmOpenOutput).toHaveBeenCalledWith("/converted");
 });
 
-it("stops after the current file and prevents closing while a conversion is running", async () => {
+it("keeps converting while hidden, restores the queue, and stops after the current file", async () => {
   let finish: (value: { outputPath: string }) => void = () => {};
   backend.ncmConvertFile.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
   render(); await click("Add NCM files"); await click("Choose output folder");
   await click("Start conversion");
-  expect(button("Close").disabled).toBe(true);
-  act(() => { host.querySelector("dialog")!.dispatchEvent(new Event("cancel", { cancelable: true })); });
-  expect(close).not.toHaveBeenCalled();
+  await click("Run in background");
+  expect(close).toHaveBeenCalledTimes(1);
+  act(() => root.render(<NcmConverter open={false} onClose={close} />));
+  expect(backend.ncmConvertFile).toHaveBeenCalledTimes(1);
+  act(() => root.render(<NcmConverter open onClose={close} />));
+  expect(host.querySelector('[data-status="converting"]')).not.toBeNull();
   await click("Stop after current file");
   await act(async () => { finish({ outputPath: "/converted/one.flac" }); await Promise.resolve(); });
   expect(backend.ncmConvertFile).toHaveBeenCalledTimes(1);
   expect(host.querySelectorAll('[data-status="pending"]')).toHaveLength(1);
   expect(button("Close").disabled).toBe(false);
-  await click("Close"); expect(close).toHaveBeenCalledTimes(1);
+  await click("Close"); expect(close).toHaveBeenCalledTimes(2);
+});
+
+it("imports only converted outputs and respects library protection", async () => {
+  const onImport = vi.fn().mockResolvedValue({ imported: 1, skipped: [], existing: [], tracks: ["1"] });
+  act(() => root.render(<NcmConverter onClose={close} onImport={onImport} />));
+  await click("Add NCM files"); await click("Choose output folder"); await click("Start conversion");
+  await click("Import converted files");
+  expect(onImport).toHaveBeenCalledWith(["/converted/one.flac"]);
+  expect(host.textContent).toContain("Imported 1 files · 0 already in library · 0 skipped");
+  expect(button("Import converted files").disabled).toBe(true);
+  act(() => root.render(<NcmConverter onClose={close} onImport={onImport} readOnly />));
+  expect(button("Import converted files").disabled).toBe(true);
+});
+
+it("shows an import failure in the dialog and allows retry", async () => {
+  const onImport = vi.fn().mockRejectedValue(new Error("The library is read-only."));
+  act(() => root.render(<NcmConverter onClose={close} onImport={onImport} />));
+  await click("Add NCM files"); await click("Choose output folder"); await click("Start conversion");
+  await click("Import converted files");
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe("The library is read-only.");
+  expect(button("Import converted files").disabled).toBe(false);
+});
+
+it.each([
+  { name: "some", imported: 1, skipped: ["/converted/two.flac: permission denied"] },
+  { name: "all", imported: 0, skipped: ["/converted/one.flac: file missing", "/converted/two.flac: permission denied"] },
+])("shows paths and reasons in collapsed details when $name files are skipped, and permits retry", async ({ imported, skipped }) => {
+  backend.ncmSelectFiles.mockResolvedValue(["/music/one.ncm", "/music/two.ncm"]);
+  const onImport = vi.fn().mockResolvedValue({
+    imported, skipped, existing: [], tracks: imported ? [{ id: "1", title: "one" }] : [],
+  });
+  act(() => root.render(<NcmConverter onClose={close} onImport={onImport} />));
+  await click("Add NCM files"); await click("Choose output folder"); await click("Start conversion");
+  await click("Import converted files");
+  expect(host.textContent).toContain(`Imported ${imported} files · 0 already in library · ${skipped.length} skipped`);
+  const details = host.querySelector("details")!;
+  expect(details.open).toBe(false);
+  expect(details.querySelector("summary")?.textContent).toBe(`Skipped files (${skipped.length})`);
+  act(() => details.querySelector("summary")!.click());
+  expect(details.open).toBe(true);
+  expect(details.querySelector("pre")?.textContent).toBe(skipped.join("\n"));
+  expect(button("Import converted files").disabled).toBe(false);
+
+  onImport.mockResolvedValue({ imported: skipped.length, skipped: [], existing: imported ? [{ id: "1", title: "one" }] : [], tracks: [] });
+  await click("Import converted files");
+  expect(onImport).toHaveBeenLastCalledWith(["/converted/one.flac", "/converted/two.flac"]);
+  expect(host.querySelector("details")).toBeNull();
+  expect(button("Import converted files").disabled).toBe(true);
+});
+
+it("renders a bounded window for thousands of files", async () => {
+  backend.ncmSelectFiles.mockResolvedValue(Array.from({ length: 5000 }, (_, i) => "/music/" + i + ".ncm"));
+  render(); await click("Add NCM files");
+  expect(host.textContent).toContain("5000 files selected");
+  expect(host.querySelectorAll("tr[data-status]").length).toBeLessThanOrEqual(20);
+  const scroller = host.querySelector("table")!.parentElement!;
+  act(() => { scroller.scrollTop = 66 * 4900; scroller.dispatchEvent(new Event("scroll", { bubbles: true })); });
+  expect(host.textContent).toContain("4900.ncm");
+  expect(host.querySelectorAll("tr[data-status]").length).toBeLessThanOrEqual(20);
 });
 
 it("shows the conversion workflow and backend errors in Simplified Chinese", async () => {

@@ -32,6 +32,10 @@
 
 .title { margin-right: auto; font-size: var(--f-size-ui); color: var(--c-text); }
 
+.loadError { display: flex; align-items: center; gap: 12px; padding: 6px 12px; color: var(--c-text); background: var(--c-panel); font-size: var(--f-size-ui); }
+.loadError span { flex: 1; }
+.loadError button { flex: none; }
+
 /* The Track Filter button: an outlined square that goes blue when the bar is
    showing, the glyph white either way. The controls sit together to the
    right of the title, immediately before the search box. */

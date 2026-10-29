@@ -123,12 +123,25 @@ Conversion changes export copies, preserving source audio and analysis timing.
 It updates device database/analysis paths and reuses unchanged conversions on
 later syncs. Changing format replaces the previous exported copy.
 
-A track that cannot be converted is omitted and reported; other selected
-tracks can still sync. Surround audio is refused instead of dropping channels;
+A new track that cannot be read, copied or converted is omitted and reported;
+other selected tracks can still sync. If that track is already on the USB,
+the whole update stops before publication instead: its previous audio,
+analysis, playlist entries and databases remain intact. This protection also
+applies when music cleanup is disabled. Fix the source and retry the update.
+Surround audio is refused instead of dropping channels;
 WAV and AIFF output beyond their 32-bit container limits is refused. Structural
 verification failures still stop publication.
 The app uses Symphonia, Rubato, built-in PCM WAV/AIFF writing, and bundled LAME. Running
 export does not require a separate FFmpeg installation.
+
+## Stopping an export
+
+Stop is checked inside audio copying, hashing and conversion, so a large file
+does not have to finish first. The current operating-system read or write
+still has to return. Analysis scanning and verification may finish their
+current phase before cancellation is handled. Staged output is discarded;
+once the interface shows publishing, the commit finishes to keep the USB
+library consistent.
 
 ## Code and tests
 

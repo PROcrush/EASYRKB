@@ -54,8 +54,16 @@ Do not disable protection to make a test pass. Browser mocks do not open it.
 
 Install Playwright browsers once with
 `pnpm exec playwright install chromium webkit`. Build before running budget
-or browser checks; Playwright also serves `dist/` through Python's HTTP server.
+or browser checks. `pnpm e2e` builds both `dist/` and the isolated `dist-mock/`
+test frontend; Playwright serves the latter through Python's HTTP server.
+When invoking Playwright directly, run `pnpm build && pnpm build:mock` first.
+The mock build exercises production JS/CSS and CSP without requiring native IPC;
+it is never used by Tauri packaging. Native startup requires a separate check.
 Use `E2E_PORT=1500 pnpm e2e` when another checkout uses the default port.
+
+Run `pnpm perf:gate` on an idle machine for serial first-paint and frame budgets.
+Ordinary parallel E2E skips timing gates; it does not certify those budgets.
+`pnpm perf:measure` builds and measures the isolated production mock frontend.
 
 Start small, for example:
 

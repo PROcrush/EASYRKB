@@ -846,11 +846,7 @@ impl Session {
                 duration_sec: u16::try_from(t.duration_sec).unwrap_or(u16::MAX),
                 rating: t.rating,
                 color_id: t.color,
-                analysis: recovered
-                    .analysis
-                    .iter()
-                    .map(|(extension, path)| Ok((extension.clone(), fs::read(path)?)))
-                    .collect::<std::io::Result<_>>()?,
+                analysis_files: recovered.analysis.clone(),
                 artwork: recovered.artwork.clone(),
                 ..Default::default()
             });

@@ -989,6 +989,7 @@ pub async fn link_take_master_tempo(state: State<'_, Arc<AppState>>) -> AppResul
 /// rekordbox 7.2.18 manual p. 256); only the Sync Manager's SYNC makes a
 /// stick hold exactly a selection (#304).
 #[tauri::command]
+#[allow(clippy::too_many_arguments, reason = "Tauri injects app and state alongside the existing export IPC fields")]
 pub async fn export_playlist<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, Arc<AppState>>,
@@ -1742,6 +1743,7 @@ fn source_track(
         file_size: library.file_size.get(i).copied().unwrap_or(0),
         year: library.year.get(i).copied().unwrap_or(0),
         analysis: read_analysis(share, analysis_path)?,
+        analysis_files: Vec::new(),
     })
 }
 

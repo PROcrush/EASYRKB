@@ -31,7 +31,7 @@ async function ensurePreview() {
   if (await reachable()) return;
   const parsed = new URL(url);
   const executable = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
-  preview = spawn(executable, ["exec", "vite", "preview", "--host", parsed.hostname, "--port", parsed.port, "--strictPort", "--outDir", "dist"], {
+  preview = spawn(executable, ["exec", "vite", "preview", "--host", parsed.hostname, "--port", parsed.port, "--strictPort", "--outDir", "dist-mock"], {
     stdio: "ignore",
   });
   for (let attempt = 0; attempt < 100; attempt += 1) {
@@ -73,7 +73,7 @@ async function frameMedian(page) {
 async function openApp(browser) {
   const context = await browser.newContext({ viewport: { width: 1800, height: 1130 }, deviceScaleFactor: 2 });
   await context.addInitScript(() => {
-    localStorage.setItem("rbl.preferences", JSON.stringify({ advanced: { protectLibrary: false } }));
+    localStorage.setItem("rbl.preferences", JSON.stringify({ advanced: { protectLibrary: false }, view: { locale: "en" } }));
   });
   const page = await context.newPage();
   await page.goto(url);

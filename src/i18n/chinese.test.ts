@@ -8,6 +8,11 @@ import { nativeMenuLabels } from "@/lib/nativeMenu";
 const t = (text: string) => translate(text, chinese);
 
 describe("reviewed rekordbox Chinese", () => {
+  it("keeps DJ terminology consistent across labels and accessibility names", () => {
+    expect(["Cue", "CUE", "Cues"].map(t)).toEqual(["CUE", "CUE", "CUE"]);
+    expect(["Hot Cue", "HOT CUE", "Hot cues"].map(t)).toEqual(["HOT CUE", "HOT CUE", "HOT CUE"]);
+    expect(["Rating", "RATING"].map(t)).toEqual(["评分", "评分"]);
+  });
   it("uses the installed rekordbox terms for the same library controls", () => {
     expect(["Collection", "Explorer", "Preferences", "Artist", "Genre", "Track Title", "Master Tempo"].map(t))
       .toEqual(["收藏夹", "浏览器", "优先选项", "表演者", "风格", "曲目标题", "主拍速"]);

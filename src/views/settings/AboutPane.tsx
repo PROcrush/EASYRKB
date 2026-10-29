@@ -1,9 +1,12 @@
 import { useEffect, useState } from "react";
 import { getBackend } from "@/ipc/client";
+import { buildInfo } from "@/lib/buildInfo";
+import { useTranslation } from "@/i18n";
 import styles from "./Preferences.module.css";
 
 /** Version and licence information for the locally maintained Chinese build. */
 export function AboutPane() {
+  const t = useTranslation();
   const [version, setVersion] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
@@ -20,6 +23,7 @@ export function AboutPane() {
         <div>
           <h1 className={styles.aboutName}>EASYRKB</h1>
           <p className={styles.aboutVersion} data-testid="about-version">v{version ?? "—"}</p>
+          <p className={styles.aboutLine}>{t("Build")}: <span data-i18n-ignore>{buildInfo.id}{buildInfo.time ? " · " + buildInfo.time : ""}</span></p>
         </div>
       </div>
       <p className={styles.aboutLine}>This build uses local reports and manual updates.</p>

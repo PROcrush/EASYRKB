@@ -37,7 +37,11 @@ void getBackend().then((backend) => {
  * on cleanup and the second sees the in-flight marker and returns, so nothing
  * ever painted. Sharing the promise means every caller still gets the result.
  */
-const inFlight = new Map<string, Promise<RenderedWaveform | null>>();
+interface PendingRender {
+  promise: Promise<RenderedWaveform | null>;
+  consumers: Set<() => boolean>;
+}
+const inFlight = new Map<string, PendingRender>();
 
 /**
  * How long a row must stay on screen before its waveform is asked for.
@@ -93,16 +97,31 @@ async function load(
   height: number,
   dpr: number,
   palette: WavePalette,
+  needed: () => boolean,
 ): Promise<RenderedWaveform | null> {
   const existing = inFlight.get(key);
-  if (existing) return existing;
+  if (existing) {
+    existing.consumers.add(needed);
+    return existing.promise;
+  }
+
+  const consumers = new Set([needed]);
+  const stillNeeded = () => {
+    for (const consumer of consumers) if (consumer()) return true;
+    return false;
+  };
 
   const pending = (async () => {
     await acquire();
     try {
+      // A row can leave while waiting for a slot or for IPC. Keep a shared
+      // request for any remaining consumer, but never rasterize an abandoned
+      // one just to put its bitmap in the cache.
+      if (!stillNeeded()) return null;
       const backend = await getBackend();
+      if (!stillNeeded()) return null;
       const data = await backend.trackWaveform(trackId, waveformKindOf(palette, false));
-      if (data.length === 0) return null;
+      if (data.length === 0 || !stillNeeded()) return null;
       const rendered = await renderPreview(data, width, height, dpr, palette);
       if (rendered) cache.set(key, rendered);
       return rendered;
@@ -115,7 +134,7 @@ async function load(
     }
   })();
 
-  inFlight.set(key, pending);
+  inFlight.set(key, { promise: pending, consumers });
   return pending;
 }
 
@@ -178,7 +197,7 @@ export const WaveformPreview = memo(function WaveformPreview({
     // Nothing is asked for until the row has settled. A row a flick goes past
     // is unmounted before this fires, and the request is never made.
     const timer = window.setTimeout(() => {
-      void load(trackId, key, width, height, dpr, palette).then((rendered) => {
+      void load(trackId, key, width, height, dpr, palette, () => !cancelled).then((rendered) => {
         if (rendered) paint(rendered);
       });
     }, SETTLE_MS);

@@ -105,8 +105,8 @@ for (const [group, values] of Object.entries(budgets.manualTargets)) {
 }
 
 exactKeys(budgets.enforcement, ["ci", "local", "measurement"], "enforcement");
-exactKeys(budgets.enforcement.ci, ["bundle", "firstRows", "ipcResponse"], "enforcement.ci");
-exactKeys(budgets.enforcement.local, ["deckFrames", "scrollFrames"], "enforcement.local");
+exactKeys(budgets.enforcement.ci, ["bundle", "ipcResponse"], "enforcement.ci");
+exactKeys(budgets.enforcement.local, ["firstRows", "deckFrames", "scrollFrames"], "enforcement.local");
 for (const [scope, values] of Object.entries({ ci: budgets.enforcement.ci, local: budgets.enforcement.local })) {
   for (const [name, value] of Object.entries(values)) {
     if (typeof value !== "string" || value.length === 0) throw new Error(`enforcement.${scope}.${name} must name its check`);

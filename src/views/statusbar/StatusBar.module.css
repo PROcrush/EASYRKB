@@ -16,6 +16,9 @@
 }
 .logo { flex: none; color: var(--c-text); white-space: nowrap; }
 .logLink { cursor: context-menu; }
+.taskNotice { flex: none; }
+.taskNotice button { padding: 2px 6px; border: 1px solid var(--c-raised); border-radius: 3px; background: var(--c-button); color: var(--c-text); font: inherit; font-size: var(--f-size-xs); cursor: pointer; white-space: nowrap; }
+.taskNotice button:focus-visible { outline: 2px solid var(--c-accent); }
 .version {
   margin-left: 3px;
   color: var(--c-status-text);

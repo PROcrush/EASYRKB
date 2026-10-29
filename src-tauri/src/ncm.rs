@@ -27,6 +27,7 @@ pub async fn ncm_convert_file(source: String, directory: String) -> AppResult<Co
 }
 
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value, reason = "Tauri injects AppHandle by value")]
 pub fn ncm_open_output<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     directory: String,

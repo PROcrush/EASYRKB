@@ -31,6 +31,9 @@ const baseline = JSON.parse(execFileSync("git", ["show", "HEAD:public/locales/zh
 const preserved = new Set(policy.preserved);
 const placeholders = value => (value.match(/\{[^}]*\}/g) ?? []).sort();
 const errors = [];
+for (const [translation, keys] of Object.entries(policy.termGroups ?? {})) {
+  for (const key of keys) if (catalog[key] !== translation) errors.push(`Inconsistent product term: ${key} must be ${translation}`);
+}
 for (const text of ui) if (catalog[text] === undefined) errors.push(`Missing UI string: ${text}`);
 const records = Object.entries(catalog).map(([source, translation]) => {
   const candidates = official.get(source) ?? [];

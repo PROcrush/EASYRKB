@@ -12,6 +12,27 @@ export function SearchField<T extends string>({ value, onChange, scope, onScopeC
   const input = inputRef ?? ownInput;
   const root = useRef<HTMLDivElement>(null);
   const menu = useRef<HTMLDivElement>(null);
+  const [draft, setDraft] = useState(value);
+  const composing = useRef(false);
+  const pending = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const change = useRef(onChange);
+  change.current = onChange;
+  const cancelPending = () => {
+    if (pending.current !== null) clearTimeout(pending.current);
+    pending.current = null;
+  };
+  const commit = (next: string, immediate = false) => {
+    cancelPending();
+    if (immediate || next === "") change.current(next);
+    else pending.current = setTimeout(() => { pending.current = null; change.current(next); }, 150);
+  };
+  // A playlist switch or an external clear owns the value, including while a
+  // delayed query is pending. Typing itself stays visible without IPC latency.
+  useEffect(() => {
+    cancelPending();
+    setDraft(value);
+  }, [value]);
+  useEffect(() => () => cancelPending(), []);
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
   useEffect(() => {
     if (!position) return;
@@ -39,9 +60,21 @@ export function SearchField<T extends string>({ value, onChange, scope, onScopeC
         const rect = root.current?.getBoundingClientRect();
         if (rect) setPosition(position ? null : { left: rect.left, top: rect.bottom + 1 });
       }}><span className={styles.glass} /><span className={styles.arrow} /></button>
-    <input ref={input} type="search" value={value} onChange={event => onChange(event.target.value)}
+    <input ref={input} type="search" value={draft} onChange={event => {
+      const next = event.target.value;
+      setDraft(next);
+      if (!composing.current) commit(next);
+    }}
+      onCompositionStart={() => { composing.current = true; cancelPending(); }}
+      onCompositionEnd={event => { composing.current = false; setDraft(event.currentTarget.value); commit(event.currentTarget.value); }}
       aria-label={label} placeholder={label} autoComplete="off" spellCheck={false}
-      onKeyDown={event => { if (event.key === "Escape") { onChange(""); setPosition(null); } event.stopPropagation(); }} />
+      onKeyDown={event => {
+        if (!composing.current && !event.nativeEvent.isComposing) {
+          if (event.key === "Escape") { setDraft(""); commit("", true); setPosition(null); }
+          else if (event.key === "Enter") commit(event.currentTarget.value, true);
+        }
+        event.stopPropagation();
+      }} />
     {position ? createPortal(<div ref={menu} role="menu" aria-label={scopeLabel} className={styles.menu}
       style={{ left: position.left, top: position.top, minWidth: menuWidth, maxHeight: `calc(100vh - ${position.top + 8}px)` }}
       onKeyDown={event => {

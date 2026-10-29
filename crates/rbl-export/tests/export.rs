@@ -690,11 +690,16 @@ fn compatibility_conversion_reuses_outputs_updates_paths_and_can_be_disabled() {
         }
         assert_eq!(std::fs::read(&source).unwrap(), original);
     }
-    // A track that cannot be converted is left out; the export still verifies.
+    // A failed update must not discard the already published USB copy.
+    let before = std::fs::read(dest.path().join("PIONEER/rekordbox/export.pdb")).unwrap();
+    let old_audio = previous_audio.unwrap();
+    let before_audio = std::fs::read(&old_audio).unwrap();
     std::fs::write(&source, b"broken flac").unwrap();
-    let report = export_with_options(dest.path(), &tracks, &playlists, &[],
-        &ExportOptions { compatibility: Some(CompatibilityFormat::Wav), ..Default::default() }, &mut |_| {}).unwrap();
-    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    let result = export_with_options(dest.path(), &tracks, &playlists, &[],
+        &ExportOptions { compatibility: Some(CompatibilityFormat::Wav), ..Default::default() }, &mut |_| {});
+    assert!(matches!(result, Err(rbl_export::ExportError::Conflict(_))), "{result:?}");
+    assert_eq!(std::fs::read(dest.path().join("PIONEER/rekordbox/export.pdb")).unwrap(), before);
+    assert_eq!(std::fs::read(old_audio).unwrap(), before_audio);
     assert!(verify(dest.path()).unwrap().is_ok());
 }
 

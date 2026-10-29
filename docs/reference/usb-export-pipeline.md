@@ -141,7 +141,8 @@ The `sync` callback in `SyncManager.tsx` runs these steps in order:
    value is polled every 2 s to enable or disable the SYNC button.
 3. `validateExportFiles(playlists)` lists selected tracks whose audio file is
    missing. If any are found, `backend.confirm` asks whether to continue.
-   Those tracks are then skipped.
+   New missing tracks may be skipped; the backend refuses an update that
+   would discard an existing USB track because its source is unavailable.
 4. If the History or Settings import preference is on, `importUsb` runs once
    per stick. This brings back play history and CDJ settings before the
    export replaces them.
@@ -415,8 +416,10 @@ In loop order:
 1. `publication.check_root()` confirms the mount's device and inode have not
    changed (Unix only; a no-op on Windows). Then progress `checking`, then a
    cancellation check.
-2. `metadata(source)`: if the file is not found, the track is added to
-   `report.skipped` and the loop moves on. A preserved device track whose
+2. `metadata(source)`: if a new file is not found, the track is added to
+   `report.skipped` and the loop moves on. If an existing USB track loses its
+   source, the whole staged update is refused, including a source that
+   disappears after the preflight check. A preserved device track whose
    audio is already missing from the stick is not skipped: its rows keep
    naming the path, nothing is copied, and verification does not count that
    file as missing (#317). rekordbox's export only visits the tracks it is
@@ -445,12 +448,23 @@ In loop order:
      stamp is recorded. Manifests without `audio_hash` fall back to
      `files_equal`. See
      [Incremental sync](usb-export-db.md#incremental-sync).
-   - *Otherwise*: `copy_staged`, or `compatibility::convert`, into the
-     stage. `copying` is reported.
+   - *Otherwise*: `copy_data_with_durability` with cancellation, or
+     `compatibility::convert_cancellable`, into the stage. `copying` is
+     reported. Copy/hash loops check between blocks, and conversion checks
+     between decode packets and resampling blocks. Cancellation propagates
+     as `ExportError::Cancelled`, never as a skipped track.
+   - A read, copy or conversion failure on an existing track aborts the whole
+     staged update via `update_failed`; it must not leave a selected track
+     in `stale` for deletion. Only a new bad track may enter `report.failed`
+     while the other tracks continue.
 6. If the track moved (for example, the artist was renamed), the old audio
    path and analysis directory go on the `obsolete` list. `same_file` stops a
    case-only rename on FAT or macOS from deleting the new copy.
-7. **Analysis re-emission.** Preserved tracks are skipped. For each source
+7. **Analysis re-emission.** Recovery and retained device tracks carry
+   `SourceTrack::analysis_files` paths, loaded only for the current track;
+   their entire analysis payload is not retained or cloned during
+   reconciliation. Inline `analysis` remains supported; supplying both forms
+   is refused. Preserved tracks skip re-emission. For each source
    DAT/EXT/2EX the code parses it, replaces `PPTH` with the stick path,
    inserts an empty `PVBR` into a DAT that has none, applies the export
    phrase mask, and replaces the DAT and EXT cue lists with the library cues
@@ -606,8 +620,10 @@ never treated as a deletion.
 
 ### On cancel
 
-Cancellation is checked at the start, once per track, and immediately before
-commit. A cancelled run returns `ExportError::Cancelled`. Dropping
+Cancellation is checked at the start, once per track, inside audio copy and
+hash loops, between decode packets/resampling blocks, and immediately before
+commit. A blocking OS read/write must still return, and analysis-stamp scans
+and staged verification do not yet check between individual files. A cancelled run returns `ExportError::Cancelled`. Dropping
 `Publication` deletes the stage (`impl Drop`). The stick keeps its previous
 generation. What may remain: the directories created in step 3, the
 `.rbxport-write.lock` file, and the result of any recovery that ran at the

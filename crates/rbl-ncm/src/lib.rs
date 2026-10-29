@@ -1,5 +1,5 @@
 //! Extract the original audio from an NCM container without re-encoding.
-//! Container layout reference: https://github.com/iqiziqi/ncmdump.rs
+//! Container layout reference: <https://github.com/iqiziqi/ncmdump.rs>
 use aes::{
     cipher::{BlockDecrypt, KeyInit},
     Aes128,
@@ -87,7 +87,8 @@ fn key_stream(reader: &mut File, length: u64) -> Result<[u8; 256], Error> {
         .strip_prefix(b"neteasecloudmusic")
         .filter(|key| !key.is_empty())
         .ok_or(Error::Damaged)?;
-    let mut table = std::array::from_fn::<_, 256, _>(|i| i as u8);
+    let mut table = [0; 256];
+    for (entry, value) in table.iter_mut().zip(0_u8..=u8::MAX) { *entry = value; }
     let mut j = 0u8;
     for i in 0..256 {
         j = j
@@ -95,8 +96,10 @@ fn key_stream(reader: &mut File, length: u64) -> Result<[u8; 256], Error> {
             .wrapping_add(secret[i % secret.len()]);
         table.swap(i, usize::from(j));
     }
-    let stream = std::array::from_fn(|i| {
-        let j = (i + 1) as u8;
+    let mut position = 0_u8;
+    let stream = std::array::from_fn(|_| {
+        position = position.wrapping_add(1);
+        let j = position;
         table[usize::from(
             table[usize::from(j)]
                 .wrapping_add(table[usize::from(j.wrapping_add(table[usize::from(j)]))]),
@@ -135,9 +138,57 @@ fn format(bytes: &[u8]) -> Result<&'static str, Error> {
     Err(Error::Unsupported)
 }
 
+/// A recognizable header alone does not establish that the extracted bytes
+/// are audio. Decode packet by packet before publication, without collecting
+/// PCM or changing the original compressed bytes.
+fn validate_audio(path: &Path, extension: &str) -> Result<(), Error> {
+    use symphonia::core::{
+        codecs::{DecoderOptions, CODEC_TYPE_FLAC, CODEC_TYPE_MP3},
+        errors::Error as DecodeError,
+        formats::FormatOptions,
+        io::{MediaSourceStream, MediaSourceStreamOptions},
+        meta::{Limit, MetadataOptions},
+        probe::Hint,
+    };
+
+    let stream = MediaSourceStream::new(Box::new(File::open(path)?), MediaSourceStreamOptions::default());
+    let mut hint = Hint::new();
+    hint.with_extension(extension);
+    // Validation does not consume tags or artwork; their original bytes stay
+    // in the extracted file without being expanded into metadata in memory.
+    let metadata = MetadataOptions { limit_metadata_bytes: Limit::Maximum(0), limit_visual_bytes: Limit::Maximum(0) };
+    let mut format = symphonia::default::get_probe()
+        .format(&hint, stream, &FormatOptions::default(), &metadata)
+        .map_err(|_| Error::Damaged)?.format;
+    let expected_codec = if extension == "flac" { CODEC_TYPE_FLAC } else { CODEC_TYPE_MP3 };
+    let track = format.tracks().iter().find(|track| track.codec_params.codec == expected_codec).ok_or(Error::Damaged)?;
+    let track_id = track.id;
+    let expected_frames = if expected_codec == CODEC_TYPE_FLAC { track.codec_params.n_frames.filter(|&frames| frames > 0) } else { None };
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions { verify: true })
+        .map_err(|_| Error::Damaged)?;
+    let mut frames = 0_u64;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(DecodeError::IoError(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(_) => return Err(Error::Damaged),
+        };
+        if packet.track_id() != track_id { continue; }
+        let audio = decoder.decode(&packet).map_err(|_| Error::Damaged)?;
+        frames = frames.checked_add(audio.frames() as u64).ok_or(Error::Damaged)?;
+    }
+    if frames == 0 || expected_frames.is_some_and(|expected| frames != expected)
+        || decoder.finalize().verify_ok == Some(false)
+    {
+        return Err(Error::Damaged);
+    }
+    Ok(())
+}
+
 /// Publishes a completed file atomically, never overwriting a source or output.
-/// Only the bounded key and one audio chunk are held in memory. Embedded audio
-/// tags are preserved byte for byte; separate NCM metadata/artwork are skipped.
+/// Extraction and validation use bounded chunks. Embedded audio tags are
+/// preserved byte for byte; separate NCM metadata/artwork are skipped.
 pub fn convert_file(source: &Path, directory: &Path) -> Result<Converted, Error> {
     if !directory.is_dir() {
         return Err(Error::OutputFolder);
@@ -147,11 +198,11 @@ pub fn convert_file(source: &Path, directory: &Path) -> Result<Converted, Error>
     let stream = key_stream(&mut reader, length)?;
     let remaining = length - reader.stream_position()?;
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    let mut chunk = [0; 64 * 1024];
+    let mut chunk = vec![0; 64 * 1024];
     let mut bytes = 0u64;
     let mut detected = None;
     while bytes < remaining {
-        let count = (remaining - bytes).min(chunk.len() as u64) as usize;
+        let count = usize::try_from((remaining - bytes).min(chunk.len() as u64)).map_err(|_| Error::Damaged)?;
         reader
             .read_exact(&mut chunk[..count])
             .map_err(|_| Error::Damaged)?;
@@ -166,6 +217,7 @@ pub fn convert_file(source: &Path, directory: &Path) -> Result<Converted, Error>
     }
     let format = detected.ok_or(Error::Damaged)?;
     temporary.as_file().sync_all()?;
+    validate_audio(temporary.path(), format)?;
     let stem = source.file_stem().ok_or(Error::Filename)?.to_string_lossy();
     // Leave room for the suffix on filesystems with a 255-byte name limit.
     let stem = stem

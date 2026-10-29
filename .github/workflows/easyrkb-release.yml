@@ -66,15 +66,33 @@ jobs:
           workspaces: ${{ runner.os == 'Windows' && '. -> C:/easyrkb-target' || '. -> target' }}
       - name: Dependencies
         run: pnpm install --frozen-lockfile
-      - name: Frontend and startup regression checks
-        run: pnpm exec vitest run src/views/ncm/NcmConverter.test.tsx src/ipc/ncm.test.ts src/ipc/client.startup.test.ts src/app/App.zoom.test.tsx src/app/App.export.test.tsx src/views/player/Player.sync.test.tsx src/lib/sync.test.ts src/lib/player.test.ts src/components/ExportTargetDialog.test.tsx src/views/settings/UsbExportPane.test.tsx src/views/sync/SyncManager.test.tsx src/lib/bugReport.test.ts
+      - name: Frontend validation
+        shell: bash
+        run: |
+          pnpm lint
+          pnpm typecheck
+          pnpm test
+          pnpm build
+          pnpm budget
+          pnpm build:mock
+      - name: Browser regression checks
+        shell: bash
+        run: |
+          pnpm exec playwright install chromium webkit
+          pnpm exec playwright test --workers=1
       - name: Chinese and release notes
         shell: bash
         run: |
           pnpm exec vitest run src/i18n/chinese.test.ts
           node scripts/release-notes.mjs validate release-notes.json 1.8.2
-      - name: NCM conversion regression checks
-        run: cargo test --locked -p rbl-ncm
+      - name: Native data and audio regression checks
+        env:
+          RBXPORT_TEST: "1"
+        run: cargo test --locked -p rbl-ncm -p rbl-audio -p rbl-export -p rbl-db -p rbl-index
+      - name: Native grid regression checks
+        env:
+          RBXPORT_TEST: "1"
+        run: cargo test --locked -p rbxport --lib grid::tests
       - name: Native production build
         run: pnpm tauri build --bundles ${{ matrix.bundles }} --config ${{ matrix.config }} -- --locked
       - name: Inspect and package
@@ -83,10 +101,6 @@ jobs:
         env:
           RBXPORT_TEST: "1"
         run: cargo test --release --locked -p rbl-deck --lib
-      - name: Native USB repair regression checks
-        env:
-          RBXPORT_TEST: "1"
-        run: cargo test --release --locked -p rbl-export --test usb_recovery --test estimate
       - name: Windows installation and startup smoke check
         if: runner.os == 'Windows'
         shell: pwsh
@@ -105,6 +119,14 @@ jobs:
           $report = Get-Content out/windows-x64-validation.json -Raw | ConvertFrom-Json
           $report | Add-Member installed_startup_smoke "passed on Windows runner; no user library or playback"
           $report | ConvertTo-Json -Depth 8 | Set-Content out/windows-x64-validation.json -Encoding utf8
+      - name: Browser failure diagnostics
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: EASYRKB-playwright-${{ matrix.platform }}
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -15,8 +15,8 @@ export const LANGUAGE_CHOICES: readonly { value: Locale; label: string }[] = [
 ];
 
 export type Catalog = Readonly<Record<string, string>>;
-const originalText = new WeakMap<Text, string>();
-const originalAttributes = new WeakMap<Element, Map<string, string>>();
+let originalText = new WeakMap<Text, string>();
+let originalAttributes = new WeakMap<Element, Map<string, string>>();
 const templateCache = new WeakMap<Catalog, readonly { pattern: RegExp; translated: string; names: readonly string[] }[]>();
 // These placeholders are UI labels or formatted counts, never user filenames
 // or track titles. Translate their composed English parts as well.
@@ -74,9 +74,13 @@ export function useTranslation(): (text: string, values?: Readonly<Record<string
 }
 
 function localize(root: Node, catalog: Catalog, force: boolean) {
+  // Mutation roots can already be inside protected user metadata. Skip that
+  // whole branch, including attribute changes and newly appended descendants.
+  const element = root instanceof Element ? root : root.parentElement;
+  if (element?.closest("[data-i18n-ignore]")) return;
   const visit = (node: Text) => {
     const parent = node.parentElement;
-    if (!parent || parent.closest("script,style,[contenteditable=true],[data-i18n-ignore]")) return;
+    if (!parent || parent.closest("script,style,[contenteditable=true]")) return;
     const current = node.data;
     let source = originalText.get(node);
     if (source === undefined || (!force && current !== translate(source, catalog))) {
@@ -91,7 +95,6 @@ function localize(root: Node, catalog: Catalog, force: boolean) {
     if (node.data !== next) node.data = next;
   };
   const visitElement = (element: Element) => {
-    if (element.closest("[data-i18n-ignore]")) return;
     let originals = originalAttributes.get(element);
     if (!originals) { originals = new Map(); originalAttributes.set(element, originals); }
     for (const name of attributes) {
@@ -108,7 +111,12 @@ function localize(root: Node, catalog: Catalog, force: boolean) {
   };
   if (root instanceof Text) visit(root);
   if (root instanceof Element) visitElement(root);
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+    // Reject skips the descendants too; a visitor-only guard still walks every
+    // title, filename and other user field in each newly mounted virtual row.
+    acceptNode: node => node instanceof Element && node.hasAttribute("data-i18n-ignore")
+      ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+  });
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     if (node instanceof Text) visit(node);
     else if (node instanceof Element) visitElement(node);
@@ -135,6 +143,15 @@ export function Localization({ children }: { children: ReactNode }) {
   useEffect(() => {
     document.documentElement.lang = locale;
     localize(document.body, catalog, true);
+    // Restore existing translated DOM first when switching back to English.
+    // New English UI already has its source text and needs no mutation scans.
+    if (locale === "en" && Object.keys(catalog).length === 0) {
+      // English changes are no longer observed. Capture their current source
+      // afresh if translation is enabled again instead of reusing old labels.
+      originalText = new WeakMap();
+      originalAttributes = new WeakMap();
+      return;
+    }
     const observer = new MutationObserver((records) => {
       for (const record of records) {
         if (record.type === "characterData") localize(record.target, catalog, false);

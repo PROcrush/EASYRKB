@@ -44,6 +44,7 @@ export interface StatusBarProps {
   analysisFailures?: number;
   /** A short-lived status-bar action, such as a downloaded update. */
   updateNotice?: ReactNode;
+  taskNotice?: ReactNode;
 }
 
 export function StatusBar({
@@ -67,6 +68,7 @@ export function StatusBar({
   onCancelAnalysis,
   analysisFailures = 0,
   updateNotice,
+  taskNotice,
 }: StatusBarProps) {
   const tip = useTooltip();
   const t = useTranslation();
@@ -108,6 +110,7 @@ export function StatusBar({
           Library read-only
         </button>
       ) : null}
+      {taskNotice ? <span className={styles.taskNotice}>{taskNotice}</span> : null}
       {/*
         Stop comes before the progress text, not after it. After it the button
         slides left and right as the counter's width changes, which makes it

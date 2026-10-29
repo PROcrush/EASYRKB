@@ -72,34 +72,37 @@ pub async fn pinyin_generate(app: tauri::AppHandle, state: State<'_, Arc<AppStat
 mod tests {
     use super::*;
     #[test]
-    fn protected_library_keeps_local_readings_across_reload_and_regeneration() {
+    fn protected_library_keeps_local_readings_across_reload_and_regeneration() -> Result<(), Box<dyn std::error::Error>> {
         use rbl_index::testing::{library_from, TestTrack};
-        let temp = tempfile::tempdir().unwrap();
-        let location = rbl_db::fixture::build(temp.path(), rbl_db::fixture::Shape::default()).unwrap();
-        let before = std::fs::read(&location.master_db).unwrap();
+        let temp = tempfile::tempdir()?;
+        let location = rbl_db::fixture::build(temp.path(), rbl_db::fixture::Shape::default())?;
+        let before = std::fs::read(&location.master_db)?;
         let library = || library_from(&[TestTrack { id: 1, title: "重庆森林", artist: "王菲", ..TestTrack::default() }]);
         let state = AppState::with_backups(temp.path().join("settings"));
         state.set_library(library(), true, None, 0, location.clone());
-        let change = TrackOverride { title: correction("重庆森林".into(), "zhong qing sen lin").unwrap(), artist: None };
-        state.save_pinyin("1", "重庆森林", "王菲", change).unwrap();
-        state.generate_pinyin(None, |_, _| {}).unwrap();
+        let change = TrackOverride { title: correction("重庆森林".into(), "zhong qing sen lin")?, artist: None };
+        state.save_pinyin("1", "重庆森林", "王菲", change)?;
+        state.generate_pinyin(None, |_, _| {})?;
         state.set_library(library(), true, None, 0, location.clone());
-        assert_eq!(state.library().unwrap().pinyin_reading("1").unwrap().title_initials, "zqsl");
+        assert_eq!(state.library()?.pinyin_reading("1").ok_or("the reloaded track lost its pinyin reading")?.title_initials, "zqsl");
         assert!(state.save_pinyin("1", "旧名称", "王菲", TrackOverride::default()).is_err());
-        assert_eq!(std::fs::read(&location.master_db).unwrap(), before);
+        assert_eq!(std::fs::read(&location.master_db)?, before);
+        Ok(())
     }
     #[test]
-    fn corrections_persist_separately_for_each_library_and_reject_bad_input() {
-        let temp = tempfile::tempdir().unwrap();
+    fn corrections_persist_separately_for_each_library_and_reject_bad_input() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
         let first = path(temp.path(), Path::new("/library-a/master.db"));
         let second = path(temp.path(), Path::new("/library-b/master.db"));
-        let change = TrackOverride { title: correction("重庆".into(), "chong qing").unwrap(), artist: None };
-        save(&first, &HashMap::from([(42, change)])).unwrap();
-        assert_eq!(read(&first).unwrap()[&42].title.as_ref().unwrap().reading, "chong qing");
-        assert!(read(&second).unwrap().is_empty());
-        assert!(correction("女".into(), "nü").unwrap().is_some());
+        let change = TrackOverride { title: correction("重庆".into(), "chong qing")?, artist: None };
+        save(&first, &HashMap::from([(42, change)]))?;
+        let saved = read(&first)?;
+        assert_eq!(saved.get(&42).and_then(|change| change.title.as_ref()).map(|title| title.reading.as_str()), Some("chong qing"));
+        assert!(read(&second)?.is_empty());
+        assert!(correction("女".into(), "nü")?.is_some());
         assert!(correction("重庆".into(), "中文").is_err());
-        std::fs::write(&first, b"broken JSON").unwrap();
+        std::fs::write(&first, b"broken JSON")?;
         assert!(read(&first).is_err());
+        Ok(())
     }
 }

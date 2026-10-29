@@ -13,6 +13,7 @@ workspace = true
 aes = "0.8"
 thiserror.workspace = true
 tempfile = "3"
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "flac"] }
 
 [[example]]
 name = "convert"

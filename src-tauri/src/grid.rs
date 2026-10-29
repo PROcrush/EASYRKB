@@ -632,8 +632,63 @@ pub async fn grid_redo<R: tauri::Runtime>(
     run(app, state, player, editor, "grid_redo", track, GridAction::Redo, deck, GridOptions::default()).await
 }
 
-/// Locks or unlocks a track's grid. Nothing in the library changes: see the
-/// module docs for where the lock lives.
+/// Updates the database flag independently of whether an editable grid exists.
+/// Bulk analysis locking also applies to unanalysed tracks and missing files;
+/// reading their optional grid must not turn a committed lock into an error.
+fn set_analysis_lock(state: &AppState, editor: &GridEditor, track: &str, on: bool) -> AppResult<GridStateDto> {
+    let _gate = state.edit_gate.lock();
+    let _files = state.analysis_write.lock();
+    let library = state.library()?;
+    let location = state.location()?;
+    crate::file_journal::recover(state.backup_dir(), &location)?;
+    // Recovery may have restored the local file after an interrupted edit.
+    // An unreadable lock list cannot safely be treated as an empty one here.
+    let refreshed_locks = match std::fs::read_to_string(&editor.locks_path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|error| AppError::internal(format!(
+            "The grid lock list could not be read ({}): {error}", editor.locks_path.display())))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+        Err(error) => return Err(lock_error(&editor.locks_path, &error)),
+    };
+    *editor.locks.lock() = Some(refreshed_locks);
+    let mut result = state_of(editor, &library, &location.share_root, track).unwrap_or_else(|error| {
+        tracing::debug!(track, error = %error, "analysis lock has no editable grid to return");
+        editor.state_for(track, &[])
+    });
+    let mut held = editor.locks.lock();
+    let locks = held.get_or_insert_with(|| read_locks(&editor.locks_path));
+    let mut next_locks = locks.clone();
+    let journal = if next_locks.remove(track) {
+        let bytes = serde_json::to_vec(&next_locks).map_err(|e| AppError::internal(e.to_string()))?;
+        let bpm = state.read_db(|db| Ok(db.connection().query_row(
+            "SELECT COALESCE(BPM, 0) FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0", [track], |row| row.get(0))?))
+            .map_err(write_error)?;
+        let journal = crate::file_journal::FileJournal::prepare(state.backup_dir(), &location, track,
+            bpm, None, true, &[(editor.locks_path.clone(), bytes)])?;
+        if let Err(error) = journal.publish() {
+            journal.rollback()?;
+            return Err(error);
+        }
+        Some(journal)
+    } else { None };
+    if let Err(error) = state.write(|writer| writer.set_analysis_lock(track, on)).map_err(write_error) {
+        if let Some(journal) = journal { journal.reconcile(&location)?; }
+        return Err(error);
+    }
+    *locks = next_locks;
+    if let Some(journal) = journal {
+        // The local file and database have both landed. Cleanup must not turn
+        // their successful mutation into an error; the USN can recover it.
+        if let Err(error) = journal.commit() {
+            tracing::warn!(error = %error, "committed analysis lock journal will be recovered on restart");
+        }
+    }
+    // The writer sets this exact flag. Reopening the encrypted database after
+    // each track adds another key derivation and another post-commit failure.
+    result.locked = on;
+    Ok(result)
+}
+
+/// Locks or unlocks analysis in the library and clears an older local lock.
 #[tauri::command]
 pub async fn grid_lock<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -642,19 +697,10 @@ pub async fn grid_lock<R: tauri::Runtime>(
     track: String,
     on: bool,
 ) -> AppResult<GridStateDto> {
-    let library = state.library()?;
-    let location = state.location()?;
     let editor = Arc::clone(&editor);
     let state = Arc::clone(&state);
     let changed = track.clone();
-    let result = blocking("grid_lock", move || {
-        let _gate = state.edit_gate.lock();
-        state.write(|writer| writer.set_analysis_lock(&track, on)).map_err(write_error)?;
-        editor.set_locked(&track, false)?;
-        let mut result = state_of(&editor, &library, &location.share_root, &track)?;
-        result.locked = database_locked(&location, &track)?;
-        Ok(result)
-    }).await?;
+    let result = blocking("grid_lock", move || set_analysis_lock(&state, &editor, &track, on)).await?;
     let _ = tauri::Emitter::emit(&app, "grid:changed", &changed);
     Ok(result)
 }
@@ -750,6 +796,77 @@ mod tests {
         state.set_library(library, false, db.schema().db_version, 0, f.location.clone());
         crate::backups::create(&state).unwrap();
         state
+    }
+
+    #[test]
+    fn analysis_lock_works_without_analysis_files_or_a_beat_grid() {
+        for missing in ["analysis-path", "dat", "beat-grid"] {
+            let f = open();
+            let dat = rbl_anlz::resolve(&f.location.share_root, RELATIVE);
+            match missing {
+                "analysis-path" => fixture::set_analysis_path(&f.location, 1, "").unwrap(),
+                "dat" => std::fs::remove_file(&dat).unwrap(),
+                _ => {
+                    let mut file = AnlzBuilder::new();
+                    file.path("/x.mp3").cue_lists(false);
+                    std::fs::write(&dat, file.finish()).unwrap();
+                }
+            }
+            let before = std::fs::read(&dat).ok();
+            let state = app_state(&f);
+            for on in [true, false] {
+                let result = set_analysis_lock(&state, &f.editor, &Fixture::track(), on).unwrap();
+                assert_eq!(result.locked, on, "{missing}");
+                assert_eq!((result.bpm_x100, result.beats), (0, 0), "{missing}");
+                assert_eq!(database_locked(&f.location, &Fixture::track()).unwrap(), on, "{missing}");
+                assert_eq!(std::fs::read(&dat).ok(), before, "locking must not create or rewrite analysis");
+            }
+        }
+    }
+
+    #[test]
+    fn analysis_lock_preserves_the_grid_state_and_clears_a_legacy_lock() {
+        let mut f = open();
+        let edited = f.edit(GridEdit::Double);
+        f.editor.set_locked(&Fixture::track(), true).unwrap();
+        let state = app_state(&f);
+        let result = set_analysis_lock(&state, &f.editor, &Fixture::track(), false).unwrap();
+        assert_eq!(result, edited.state);
+        assert!(!f.editor.is_locked(&Fixture::track()));
+        assert!(!GridEditor::at(&f.dir.path().join("app")).is_locked(&Fixture::track()));
+    }
+
+    #[test]
+    fn a_refused_analysis_lock_remains_an_error_and_keeps_the_previous_locks() {
+        let f = open();
+        f.editor.set_locked(&Fixture::track(), true).unwrap();
+        let state = app_state(&f);
+        let db = Db::open(f.location.clone(), OpenMode::ReadWrite).unwrap();
+        db.connection().execute_batch("CREATE TRIGGER refuse_analysis_lock BEFORE UPDATE OF Analysed ON djmdContent BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
+        drop(db);
+        assert!(set_analysis_lock(&state, &f.editor, &Fixture::track(), true).is_err());
+        assert!(!database_locked(&f.location, &Fixture::track()).unwrap());
+        assert!(f.editor.is_locked(&Fixture::track()));
+        assert!(GridEditor::at(&f.dir.path().join("app")).is_locked(&Fixture::track()));
+    }
+
+    #[test]
+    fn a_local_lock_file_failure_does_not_commit_the_database_flag() {
+        let f = open();
+        let state = app_state(&f);
+        f.editor.set_locked(&Fixture::track(), true).unwrap();
+        // An unavailable publication destination must fail before DB commit.
+        // A directory is deterministic on every host, unlike permission bits.
+        let backup = f.editor.locks_path.with_extension("saved");
+        std::fs::rename(&f.editor.locks_path, &backup).unwrap();
+        std::fs::create_dir(&f.editor.locks_path).unwrap();
+        let result = set_analysis_lock(&state, &f.editor, &Fixture::track(), true);
+        assert!(result.is_err());
+        assert!(!database_locked(&f.location, &Fixture::track()).unwrap());
+        assert!(f.editor.is_locked(&Fixture::track()));
+        std::fs::remove_dir(&f.editor.locks_path).unwrap();
+        std::fs::rename(backup, &f.editor.locks_path).unwrap();
+        assert!(GridEditor::at(&f.dir.path().join("app")).is_locked(&Fixture::track()));
     }
 
     #[test]

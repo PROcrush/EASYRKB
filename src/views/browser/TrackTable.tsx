@@ -251,7 +251,10 @@ const EditableCell = memo(function EditableCell({
   const pressedOnSelected = useRef(false);
   const editTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelPendingEdit = useCallback(() => {
-    if (editTimer.current !== null) clearTimeout(editTimer.current);
+    // Only delayed title edits register these global listeners. Untouched
+    // virtual rows can leave by the dozens per frame without any to remove.
+    if (editTimer.current === null) return;
+    clearTimeout(editTimer.current);
     editTimer.current = null;
     document.removeEventListener("pointerdown", cancelPendingEdit, true);
     document.removeEventListener("keydown", cancelPendingEdit, true);
@@ -736,18 +739,16 @@ const TrackRow = memo(function TrackRow({
  * A drag out of the track list.
  *
  * `ids` is what a playlist would take — the selection, or the one row grabbed
- * from outside it. `row` is the row under the hand, which is what a deck
- * takes: a deck holds one track, and dropping four onto it has no meaning.
+ * from outside it. A multi-selection resolves its first row from the backend
+ * at drop time, since the earliest selected row may no longer be cached.
  */
 export interface TrackDrag {
   /** Every track travelling: the selection, or the one row grabbed outside it. */
   ids: readonly string[];
-  /**
-   * The one a deck takes: the topmost of them in the list, as rekordbox
-   * loads the first of a dropped selection rather than the row the hand
-   * was on [OBS].
-   */
+  /** Grabbed row; the deck can use it directly only for a single-row drag. */
   row: RowDto;
+  /** Multi-row drops resolve the topmost selected row, regardless of cache eviction. */
+  resolveRow?: () => Promise<RowDto | undefined>;
 }
 
 export interface TrackTableProps {
@@ -1200,24 +1201,14 @@ export const TrackTable = memo(function TrackTable({
       // Whatever is selected, plus the row grabbed if it was not part of it —
       // dragging an unselected row should move that row, not the selection
       // somewhere else on screen.
-      if (!selection.ids.has(row.id)) {
+      if (!selection.ids.has(row.id) || selection.ids.size === 1) {
         onDragTracks?.({ ids: [row.id], row });
         return;
       }
-      // A playlist takes all of them; a deck takes the first in list order,
-      // which is what rekordbox loads from a dropped selection — not the row
-      // under the hand. Found by walking the list from the top: the rows the
-      // selection was made from are in the cache, and the walk ends at the
-      // first hit. Once per drag, not per frame.
-      let first = row;
-      for (let i = 0; i < view.count; i += 1) {
-        const at = view.rowAt(i);
-        if (at && selection.ids.has(at.id)) {
-          first = at;
-          break;
-        }
-      }
-      onDragTracks?.({ ids: [...selection.ids], row: first });
+      // Publish the drag synchronously so even an immediate drop is accepted.
+      // The deck resolves its row before loading; a playlist needs only ids.
+      const ids = selection.ids;
+      onDragTracks?.({ ids: [...ids], row, resolveRow: () => view.firstSelectedRow(ids) });
     },
     [selection.ids, onDragTracks, view],
   );
@@ -1226,6 +1217,8 @@ export const TrackTable = memo(function TrackTable({
   // rather than read back from the drag event: `dataTransfer` will not give
   // its payload up during `dragover`, only on the drop.
   const carrying = useRef<readonly string[] | null>(null);
+  // Shared by memoized rows; a new function per scroll would redraw them all.
+  const isLocalDrag = useCallback(() => carrying.current !== null, []);
   const [dropAt, setDropAt] = useState<{ index: number; below: boolean } | null>(null);
   // A library refresh can replace the source row before the browser sends
   // dragend. The shell clears its drag on a successful drop, so clear this
@@ -1720,12 +1713,18 @@ export const TrackTable = memo(function TrackTable({
             <FilterIcon className={styles.filterGlyph} />
           </button>
         ) : null}
-        <SearchField className={styles.search} value={query} onChange={onQueryChange}
+        <SearchField key={view.sourceKey} className={styles.search} value={query} onChange={onQueryChange}
           scope={searchField} onScopeChange={onSearchFieldChange ?? (() => undefined)} options={TRACK_SEARCH_OPTIONS}
           label="Search within this track list" scopeLabel="Track search scope" inputRef={searchRef} />
       </div>
 
-      {filterOpen ? filterBar : null}
+      <div>
+        {filterOpen ? filterBar : null}
+        {view.error ? <div role="alert" className={styles.loadError}>
+          <span>{t("Could not load tracks.")} {t(view.error)}</span>
+          <button type="button" onClick={view.retry}>{t("Retry")}</button>
+        </div> : null}
+      </div>
 
       <div className={styles.scroll} ref={scrollRef} data-testid="track-scroll" role="grid" aria-rowcount={view.count}>
         {/*
@@ -1792,7 +1791,7 @@ export const TrackTable = memo(function TrackTable({
                 onOpen={handleOpen}
                 onMenu={openTrackMenu}
                 reorderable={Boolean(onReorder)}
-                isLocalDrag={() => carrying.current !== null}
+                isLocalDrag={isLocalDrag}
                 dropEdge={
                   dropAt?.index === item.index ? (dropAt.below ? "below" : "above") : null
                 }
